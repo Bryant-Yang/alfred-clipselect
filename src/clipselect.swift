@@ -1,0 +1,1740 @@
+import AppKit
+import ApplicationServices
+import CryptoKit
+import Foundation
+import ImageIO
+import SQLite3
+
+private let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+private let kindNames: [Int: String] = [0: "文字", 1: "图片", 2: "文件"]
+
+private let imageDimsRegex = try! NSRegularExpression(pattern: "(\\d+)\\s*x\\s*(\\d+)", options: .caseInsensitive)
+private let imageSizeRegex = try! NSRegularExpression(pattern: "\\(([^)]+)\\)")
+private let categoryFilterRegex = try! NSRegularExpression(
+    pattern: "^[:：](文字|图片|文件|text|image|img|file)(?:\\s+|$)",
+    options: .caseInsensitive
+)
+
+private struct UndoBatchMeta: Codable {
+    let id: String
+    let count: Int
+    let isClearAll: Bool
+}
+
+private struct SessionState: Codable {
+    var session: String
+    var selected: [String]
+    var confirmClear: Bool
+    var undoBatches: [UndoBatchMeta]
+}
+
+private struct UndoRow: Codable {
+    let rowid: Int64
+    let item: String
+    let ts: Int64
+    let app: String?
+    let apppath: String?
+    let dataType: Int
+    let dataHash: String?
+}
+
+private struct ClipRow {
+    let rowid: Int64
+    let stamp: String
+    let key: String
+    let clip: String
+    let kind: Int
+    let token: String?
+    let source: String
+}
+
+private struct CountSummary {
+    let total: Int
+    let text: Int
+    let image: Int
+    let file: Int
+
+    var breakdown: String {
+        var parts: [String] = []
+        if text > 0 { parts.append("\(text) 条文字") }
+        if image > 0 { parts.append("\(image) 张图片") }
+        if file > 0 { parts.append("\(file) 条文件") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct EntryView {
+    let title: String
+    let label: String
+    let iconKind: String
+    let detail: String
+    let names: [String]
+    let paths: [String]
+    let iconPath: String?
+    let iconIsFileIcon: Bool
+    let quicklookURL: String?
+    let unavailable: Bool
+    let missing: Int
+}
+
+private struct IconSpec {
+    let id: String
+    let kind: String
+    let path: String?
+    let order: Int
+    let picking: Bool
+    let disabled: Bool
+}
+
+private enum ClipError: Error {
+    case missingDatabase
+    case message(String)
+}
+
+// MARK: - Paths & Environment
+
+private let fm = FileManager.default
+
+private func env(_ name: String) -> String {
+    ProcessInfo.processInfo.environment[name] ?? ""
+}
+
+private func databasePath() -> String {
+    let override = env("clipselect_db_path")
+    if !override.isEmpty { return override }
+    return NSHomeDirectory() + "/Library/Application Support/Alfred/Databases/clipboard.alfdb"
+}
+
+private func mediaDirPath() -> String {
+    databasePath() + ".data"
+}
+
+private func isValidToken(_ token: String?) -> Bool {
+    guard let token = token, !token.isEmpty else { return false }
+    return token.range(of: "^[0-9a-fA-F]+\\.[a-zA-Z0-9]+$", options: .regularExpression) != nil
+}
+
+private func mediaPath(_ token: String?) -> String? {
+    guard let token = token, isValidToken(token) else { return nil }
+    return mediaDirPath() + "/" + token
+}
+
+private func cacheDir() throws -> String {
+    let cache = env("alfred_workflow_cache")
+    guard !cache.isEmpty else { throw ClipError.message("Alfred 缓存目录不可用。") }
+    try fm.createDirectory(atPath: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return cache
+}
+
+private func statePath() throws -> String {
+    try cacheDir() + "/selection.json"
+}
+
+private func heartbeatPath() throws -> String {
+    try cacheDir() + "/session.heartbeat"
+}
+
+private func undoRootDir() throws -> String {
+    try cacheDir() + "/undo"
+}
+
+private func sessionUndoDir(_ session: String) throws -> String {
+    try undoRootDir() + "/" + session
+}
+
+private func undoFlagPath(_ session: String) throws -> String {
+    try sessionUndoDir(session) + "/has_undo"
+}
+
+private func intentPath() throws -> String {
+    try cacheDir() + "/key.intent"
+}
+
+private func consumeFreshIntent(expectedSession: String) -> String? {
+    guard let path = try? intentPath(),
+          let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+        return nil
+    }
+    try? fm.removeItem(atPath: path)
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let session = obj["session"] as? String,
+          session == expectedSession,
+          let action = obj["action"] as? String,
+          let ts = obj["ts"] as? Double,
+          Date().timeIntervalSince1970 - ts < 0.6 else {
+        return nil
+    }
+    return action
+}
+
+private func iconCacheDir() throws -> String {
+    let dir = try cacheDir() + "/icons-v2"
+    if !fm.fileExists(atPath: dir) {
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    return dir
+}
+
+private func pasteStagingRootDir() throws -> String {
+    try cacheDir() + "/paste-staging"
+}
+
+private func pruneExpiredPasteStaging(maxAge: TimeInterval = 900) {
+    guard let root = try? pasteStagingRootDir(),
+          let entries = try? fm.contentsOfDirectory(atPath: root) else {
+        return
+    }
+    let now = Date()
+    for name in entries {
+        let full = root + "/" + name
+        if let attrs = try? fm.attributesOfItem(atPath: full),
+           let mod = attrs[.modificationDate] as? Date,
+           now.timeIntervalSince(mod) > maxAge {
+            try? fm.removeItem(atPath: full)
+        }
+    }
+}
+
+private func isValidKey(_ key: String) -> Bool {
+    key.range(of: "^[0-9]+:[0-9]+$", options: .regularExpression) != nil
+}
+
+private func parseKey(_ key: String) -> (rowid: Int64, ts: Int64)? {
+    guard isValidKey(key) else { return nil }
+    let parts = key.split(separator: ":")
+    guard parts.count == 2, let id = Int64(parts[0]), let ts = Int64(parts[1]) else { return nil }
+    return (id, ts)
+}
+
+// MARK: - State Persistence
+
+private func saveState(_ state: SessionState) throws {
+    let path = try statePath()
+    let data = try JSONEncoder().encode(state)
+    try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    try syncUndoFlag(state)
+}
+
+private func loadActiveState() throws -> SessionState {
+    let path = try statePath()
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    let state = try JSONDecoder().decode(SessionState.self, from: data)
+    let expected = env("clipSession")
+    if !expected.isEmpty && state.session != expected {
+        throw ClipError.message("选择会话已过期。")
+    }
+    return state
+}
+
+private func touchHeartbeat(_ session: String) {
+    guard let path = try? heartbeatPath() else { return }
+    try? Data(session.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+}
+
+private func syncUndoFlag(_ state: SessionState) throws {
+    let dir = try sessionUndoDir(state.session)
+    let flag = try undoFlagPath(state.session)
+    if state.undoBatches.isEmpty {
+        try? fm.removeItem(atPath: flag)
+    } else {
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data("1".utf8).write(to: URL(fileURLWithPath: flag), options: .atomic)
+    }
+}
+
+private func removeDirectoryIfExists(_ path: String) {
+    if fm.fileExists(atPath: path) {
+        try? fm.removeItem(atPath: path)
+    }
+}
+
+// MARK: - SQLite Engine
+
+private final class ClipDB {
+    private var db: OpaquePointer?
+
+    init(readOnly: Bool) throws {
+        let path = databasePath()
+        guard fm.fileExists(atPath: path) else {
+            throw ClipError.missingDatabase
+        }
+        let flags = readOnly
+            ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+            : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX)
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(path, &handle, flags, nil)
+        guard rc == SQLITE_OK, let opened = handle else {
+            if let handle = handle { sqlite3_close(handle) }
+            throw ClipError.message("无法读取 Alfred 剪贴板历史。")
+        }
+        sqlite3_busy_timeout(opened, 5000)
+        self.db = opened
+    }
+
+    deinit {
+        if let db = db { sqlite3_close(db) }
+    }
+
+    private func columnString(_ stmt: OpaquePointer?, _ index: Int32) -> String? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
+              let cstr = sqlite3_column_text(stmt, index) else {
+            return nil
+        }
+        return String(cString: cstr)
+    }
+
+    func countSummary() -> CountSummary {
+        let sql = "SELECT dataType, COUNT(*) FROM clipboard WHERE dataType IN (0,1,2) AND length(item) > 0 GROUP BY dataType"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            return CountSummary(total: 0, text: 0, image: 0, file: 0)
+        }
+        defer { sqlite3_finalize(stmt) }
+        var text = 0, image = 0, file = 0
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let kind = Int(sqlite3_column_int(stmt, 0))
+            let count = Int(sqlite3_column_int(stmt, 1))
+            switch kind {
+            case 0: text = count
+            case 1: image = count
+            case 2: file = count
+            default: break
+            }
+        }
+        return CountSummary(total: text + image + file, text: text, image: image, file: file)
+    }
+
+    func queryEntries(categoryKind: Int?, term: String, limit: Int?) -> [ClipRow] {
+        var clauses = ["dataType IN (0,1,2)", "length(item) > 0"]
+        if let kind = categoryKind {
+            clauses.append("dataType = \(kind)")
+        }
+        if !term.isEmpty {
+            clauses.append("(dataType != 0 OR instr(lower(CAST(item AS TEXT)), ?) > 0)")
+        }
+        var sql = "SELECT rowid, CAST(ts AS TEXT), CAST(item AS TEXT), dataType, dataHash, COALESCE(app, '') FROM clipboard WHERE "
+            + clauses.joined(separator: " AND ")
+            + " ORDER BY ts DESC, rowid DESC"
+        if let limit = limit {
+            sql += " LIMIT \(limit)"
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        if !term.isEmpty {
+            sqlite3_bind_text(stmt, 1, term, -1, sqliteTransient)
+        }
+        var rows: [ClipRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowid = sqlite3_column_int64(stmt, 0)
+            let stamp = columnString(stmt, 1) ?? "0"
+            let clip = columnString(stmt, 2) ?? ""
+            let kind = Int(sqlite3_column_int(stmt, 3))
+            let token = columnString(stmt, 4)
+            let source = columnString(stmt, 5) ?? ""
+            rows.append(ClipRow(rowid: rowid, stamp: stamp, key: "\(rowid):\(stamp)", clip: clip, kind: kind, token: token, source: source))
+        }
+        return rows
+    }
+
+    func findEntries(keys: [String]) -> [ClipRow] {
+        let parsed = keys.compactMap(parseKey)
+        guard !parsed.isEmpty else { return [] }
+        let ids = Array(Set(parsed.map { String($0.rowid) })).joined(separator: ",")
+        let sql = "SELECT rowid, CAST(ts AS TEXT), CAST(item AS TEXT), dataType, dataHash, COALESCE(app, '') FROM clipboard WHERE dataType IN (0,1,2) AND length(item) > 0 AND rowid IN (\(ids))"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var byKey: [String: ClipRow] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowid = sqlite3_column_int64(stmt, 0)
+            let stamp = columnString(stmt, 1) ?? "0"
+            let clip = columnString(stmt, 2) ?? ""
+            let kind = Int(sqlite3_column_int(stmt, 3))
+            let token = columnString(stmt, 4)
+            let source = columnString(stmt, 5) ?? ""
+            let key = "\(rowid):\(stamp)"
+            byKey[key] = ClipRow(rowid: rowid, stamp: stamp, key: key, clip: clip, kind: kind, token: token, source: source)
+        }
+        return keys.compactMap { byKey[$0] }
+    }
+
+    func fetchUndoRows(keys: [String]?) -> [UndoRow] {
+        let sql: String
+        if let keys = keys {
+            let parsed = keys.compactMap(parseKey)
+            guard !parsed.isEmpty else { return [] }
+            let conds = parsed.map { "(rowid = \($0.rowid) AND CAST(ts AS TEXT) = '\($0.ts)')" }.joined(separator: " OR ")
+            sql = "SELECT rowid, CAST(item AS TEXT), CAST(ts AS INTEGER), app, apppath, dataType, dataHash FROM clipboard WHERE \(conds)"
+        } else {
+            sql = "SELECT rowid, CAST(item AS TEXT), CAST(ts AS INTEGER), app, apppath, dataType, dataHash FROM clipboard"
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var rows: [UndoRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append(UndoRow(
+                rowid: sqlite3_column_int64(stmt, 0),
+                item: columnString(stmt, 1) ?? "",
+                ts: sqlite3_column_int64(stmt, 2),
+                app: columnString(stmt, 3),
+                apppath: columnString(stmt, 4),
+                dataType: Int(sqlite3_column_int(stmt, 5)),
+                dataHash: columnString(stmt, 6)
+            ))
+        }
+        return rows
+    }
+
+    func exec(_ sql: String) throws {
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
+        if let errMsg = errMsg { sqlite3_free(errMsg) }
+        guard rc == SQLITE_OK else {
+            throw ClipError.message("更新剪贴板数据库失败。")
+        }
+    }
+
+    func deleteRows(keys: [String]?) throws {
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            if let keys = keys {
+                let parsed = keys.compactMap(parseKey)
+                guard !parsed.isEmpty else {
+                    try? exec("ROLLBACK;")
+                    return
+                }
+                let conds = parsed.map { "(rowid = \($0.rowid) AND CAST(ts AS TEXT) = '\($0.ts)')" }.joined(separator: " OR ")
+                try exec("DELETE FROM clipboard WHERE \(conds);")
+            } else {
+                try exec("DELETE FROM clipboard;")
+            }
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    func usedTokens(among tokens: [String]) -> Set<String> {
+        let valid = Array(Set(tokens.filter { isValidToken($0) }))
+        guard !valid.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: valid.count).joined(separator: ",")
+        let sql = "SELECT DISTINCT dataHash FROM clipboard WHERE dataHash IN (\(placeholders))"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        for (i, token) in valid.enumerated() {
+            sqlite3_bind_text(stmt, Int32(i + 1), token, -1, sqliteTransient)
+        }
+        var used: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let token = columnString(stmt, 0) { used.insert(token) }
+        }
+        return used
+    }
+
+    func restoreRows(_ rows: [UndoRow]) throws {
+        guard !rows.isEmpty else { return }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let sqlWithID = "INSERT OR IGNORE INTO clipboard(rowid, item, ts, app, apppath, dataType, dataHash) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            let sqlNoID = "INSERT INTO clipboard(item, ts, app, apppath, dataType, dataHash) VALUES (?, ?, ?, ?, ?, ?)"
+            var stmtID: OpaquePointer?
+            var stmtNoID: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sqlWithID, -1, &stmtID, nil) == SQLITE_OK,
+                  sqlite3_prepare_v2(db, sqlNoID, -1, &stmtNoID, nil) == SQLITE_OK else {
+                if let s = stmtID { sqlite3_finalize(s) }
+                if let s = stmtNoID { sqlite3_finalize(s) }
+                throw ClipError.message("恢复剪贴板记录失败。")
+            }
+            defer {
+                sqlite3_finalize(stmtID)
+                sqlite3_finalize(stmtNoID)
+            }
+
+            func bindOptional(_ stmt: OpaquePointer?, _ idx: Int32, _ value: String?) {
+                if let value = value {
+                    sqlite3_bind_text(stmt, idx, value, -1, sqliteTransient)
+                } else {
+                    sqlite3_bind_null(stmt, idx)
+                }
+            }
+
+            for row in rows {
+                sqlite3_reset(stmtID)
+                sqlite3_clear_bindings(stmtID)
+                sqlite3_bind_int64(stmtID, 1, row.rowid)
+                sqlite3_bind_text(stmtID, 2, row.item, -1, sqliteTransient)
+                sqlite3_bind_int64(stmtID, 3, row.ts)
+                bindOptional(stmtID, 4, row.app)
+                bindOptional(stmtID, 5, row.apppath)
+                sqlite3_bind_int(stmtID, 6, Int32(row.dataType))
+                bindOptional(stmtID, 7, row.dataHash)
+                guard sqlite3_step(stmtID) == SQLITE_DONE else {
+                    throw ClipError.message("恢复剪贴板记录失败。")
+                }
+                if sqlite3_changes(db) == 0 {
+                    sqlite3_reset(stmtNoID)
+                    sqlite3_clear_bindings(stmtNoID)
+                    sqlite3_bind_text(stmtNoID, 1, row.item, -1, sqliteTransient)
+                    sqlite3_bind_int64(stmtNoID, 2, row.ts)
+                    bindOptional(stmtNoID, 3, row.app)
+                    bindOptional(stmtNoID, 4, row.apppath)
+                    sqlite3_bind_int(stmtNoID, 5, Int32(row.dataType))
+                    bindOptional(stmtNoID, 6, row.dataHash)
+                    guard sqlite3_step(stmtNoID) == SQLITE_DONE else {
+                        throw ClipError.message("恢复剪贴板记录失败。")
+                    }
+                }
+            }
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+}
+
+// MARK: - Formatting & Describing Entries
+
+private func compactText(_ value: String, limit: Int = 82) -> String {
+    let collapsed = value.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if collapsed.count <= limit { return collapsed }
+    return String(collapsed.prefix(limit - 1)) + "…"
+}
+
+private func relativeTime(_ stamp: String) -> String {
+    let ts = Double(stamp) ?? 0
+    let age = max(0, Date().timeIntervalSinceReferenceDate - ts)
+    if age < 60 { return "刚刚" }
+    if age < 3600 { return "\(Int(age / 60)) 分钟前" }
+    if age < 86400 { return "\(Int(age / 3600)) 小时前" }
+    return "\(Int(age / 86400)) 天前"
+}
+
+private func readFilePaths(_ plistPath: String?) -> [String] {
+    guard let plistPath = plistPath,
+          let arr = NSArray(contentsOfFile: plistPath) as? [String],
+          arr.allSatisfy({ $0.hasPrefix("/") }) else {
+        return []
+    }
+    return arr
+}
+
+private let decimalFormatter: NumberFormatter = {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    return f
+}()
+
+private func describeEntry(_ row: ClipRow) -> EntryView {
+    if row.kind == 0 {
+        let trimmed = row.clip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLink = trimmed.range(of: "^https?://\\S+$", options: [.regularExpression, .caseInsensitive]) != nil
+        let charCount = row.clip.count
+        let countStr = decimalFormatter.string(from: NSNumber(value: charCount)) ?? "\(charCount)"
+        let title = compactText(row.clip)
+        return EntryView(
+            title: title.isEmpty ? "空白文本" : title,
+            label: isLink ? "链接" : "文字",
+            iconKind: isLink ? "link" : "text",
+            detail: "\(countStr) 字",
+            names: [],
+            paths: [],
+            iconPath: nil,
+            iconIsFileIcon: false,
+            quicklookURL: nil,
+            unavailable: false,
+            missing: 0
+        )
+    }
+
+    let path = mediaPath(row.token)
+    if row.kind == 1 {
+        let fullRange = NSRange(row.clip.startIndex..., in: row.clip)
+        var title = "图片"
+        if let match = imageDimsRegex.firstMatch(in: row.clip, range: fullRange),
+           let r1 = Range(match.range(at: 1), in: row.clip),
+           let r2 = Range(match.range(at: 2), in: row.clip) {
+            title = "图片  \(row.clip[r1]) × \(row.clip[r2])"
+        }
+        var detail = ""
+        if let match = imageSizeRegex.firstMatch(in: row.clip, range: fullRange),
+           let r1 = Range(match.range(at: 1), in: row.clip) {
+            detail = String(row.clip[r1])
+        }
+        let exists = path.map { fm.fileExists(atPath: $0) } ?? false
+        return EntryView(
+            title: title,
+            label: "图片",
+            iconKind: "image",
+            detail: detail,
+            names: [],
+            paths: [],
+            iconPath: exists ? path : nil,
+            iconIsFileIcon: false,
+            quicklookURL: exists ? path : nil,
+            unavailable: !exists,
+            missing: 0
+        )
+    }
+
+    let paths = readFilePaths(path)
+    let available = paths.filter { fm.fileExists(atPath: $0) }
+    let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+    let firstName = names.first ?? "文件"
+    let missing = paths.count - available.count
+    let title = paths.count > 1 ? compactText(firstName, limit: 64) + " 等 \(paths.count) 项" : compactText(firstName)
+    return EntryView(
+        title: title,
+        label: "文件",
+        iconKind: "file",
+        detail: "",
+        names: names,
+        paths: paths,
+        iconPath: available.first,
+        iconIsFileIcon: !available.isEmpty,
+        quicklookURL: available.first,
+        unavailable: paths.isEmpty || missing > 0,
+        missing: missing
+    )
+}
+
+// MARK: - In-Process Icon Renderer
+
+private func srgbColor(_ hex: UInt32) -> NSColor {
+    NSColor(
+        srgbRed: CGFloat((hex >> 16) & 255) / 255,
+        green: CGFloat((hex >> 8) & 255) / 255,
+        blue: CGFloat(hex & 255) / 255,
+        alpha: 1
+    )
+}
+
+private func symbolImage(for spec: IconSpec) -> NSImage? {
+    if spec.kind == "image", let path = spec.path,
+       let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+       ] as CFDictionary) {
+        return NSImage(cgImage: image, size: .zero)
+    }
+    if spec.kind == "file", let path = spec.path {
+        return NSWorkspace.shared.icon(forFile: path)
+    }
+    let symbolMap = [
+        "text": "text.alignleft",
+        "link": "link",
+        "image": "photo",
+        "file": "doc",
+        "select": "checklist",
+        "paste": "doc.on.clipboard",
+        "empty": "magnifyingglass",
+        "warning": "exclamationmark.triangle",
+        "delete": "trash",
+        "clear": "trash.fill",
+        "cancel": "arrow.uturn.backward",
+        "undo": "arrow.uturn.backward.circle"
+    ]
+    guard let symbol = NSImage(systemSymbolName: symbolMap[spec.kind] ?? "doc", accessibilityDescription: nil) else {
+        return nil
+    }
+    let tint: NSColor
+    if spec.kind == "delete" || spec.kind == "clear" {
+        tint = srgbColor(0xC94A4A)
+    } else if spec.kind == "undo" {
+        tint = srgbColor(0x2F6FB6)
+    } else if spec.kind == "paste" || spec.kind == "select" || spec.kind == "link" {
+        tint = srgbColor(0x337A78)
+    } else {
+        tint = srgbColor(0x5C6C7C)
+    }
+    return symbol.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 56, weight: .medium))?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tint]))
+}
+
+private func drawIcon(_ spec: IconSpec, to output: URL) throws {
+    let size = NSSize(width: 128, height: 128)
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
+
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    let bounds = NSRect(origin: .zero, size: size).insetBy(dx: 5, dy: 5)
+    let tile = NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24)
+    let tileBg: UInt32
+    let strokeHex: UInt32
+    if spec.kind == "delete" || spec.kind == "clear" {
+        tileBg = 0xF7EAEA
+        strokeHex = 0xE7CACA
+    } else if spec.kind == "undo" {
+        tileBg = 0xEAF1FA
+        strokeHex = 0xCADBF0
+    } else if spec.kind == "image" {
+        tileBg = 0xF0F2F5
+        strokeHex = 0xD5DDE5
+    } else {
+        tileBg = 0xE7ECF1
+        strokeHex = 0xD5DDE5
+    }
+    srgbColor(tileBg).setFill()
+    tile.fill()
+    srgbColor(strokeHex).withAlphaComponent(0.8).setStroke()
+    tile.lineWidth = 1
+    tile.stroke()
+
+    if let image = symbolImage(for: spec), image.size.width > 0, image.size.height > 0 {
+        let inset: CGFloat = spec.kind == "image" ? 12 : 30
+        let frame = bounds.insetBy(dx: inset, dy: inset)
+        let scale = min(frame.width / image.size.width, frame.height / image.size.height)
+        let targetSize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        let target = NSRect(
+            x: frame.midX - targetSize.width / 2,
+            y: frame.midY - targetSize.height / 2,
+            width: targetSize.width,
+            height: targetSize.height
+        )
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(
+            roundedRect: frame,
+            xRadius: spec.kind == "image" ? 10 : 0,
+            yRadius: spec.kind == "image" ? 10 : 0
+        ).addClip()
+        image.draw(in: target, from: .zero, operation: .sourceOver, fraction: spec.disabled ? 0.45 : 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    if spec.picking {
+        let badge = NSBezierPath(ovalIn: NSRect(x: 85, y: 1, width: 40, height: 40))
+        srgbColor(spec.order > 0 ? 0x287F78 : 0xF7F9FB).setFill()
+        badge.fill()
+        srgbColor(spec.order > 0 ? 0xFFFFFF : 0xA3AFBB).setStroke()
+        badge.lineWidth = 3
+        badge.stroke()
+        if spec.order > 0 {
+            let text = String(spec.order) as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 23, weight: .bold),
+                .foregroundColor: NSColor.white
+            ]
+            let extent = text.size(withAttributes: attrs)
+            text.draw(at: NSPoint(x: 105 - extent.width / 2, y: 21 - extent.height / 2), withAttributes: attrs)
+        }
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    if let png = bitmap.representation(using: .png, properties: [:]) {
+        try png.write(to: output, options: .atomic)
+    }
+}
+
+private func renderIconPath(for spec: IconSpec, cacheDir: String) -> String? {
+    let signature = [spec.kind, spec.path ?? "", String(spec.order), String(spec.picking), String(spec.disabled)].joined(separator: "\n")
+    let digest = SHA256.hash(data: Data(signature.utf8))
+    let hash = digest.map { String(format: "%02x", $0) }.joined()
+    let path = cacheDir + "/" + hash + ".png"
+    if access(path, F_OK) == 0 { return path }
+    do {
+        try drawIcon(spec, to: URL(fileURLWithPath: path))
+        return access(path, F_OK) == 0 ? path : nil
+    } catch {
+        return nil
+    }
+}
+
+// MARK: - Helper Spawning & Session Start
+
+private func executableDirectory() -> String {
+    URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent().path
+}
+
+private func launchSpaceHelper(session: String) {
+    guard env("clipselect_disable_key_helper") != "1" else { return }
+    let helper = executableDirectory() + "/space-select"
+    guard fm.isExecutableFile(atPath: helper),
+          let state = try? statePath(),
+          let hb = try? heartbeatPath(),
+          let uDir = try? sessionUndoDir(session),
+          let uFlag = try? undoFlagPath(session),
+          let intent = try? intentPath() else {
+        return
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: helper)
+    proc.arguments = [state, hb, session, uDir, uFlag, intent]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try? proc.run()
+}
+
+private func handleStart() throws -> [String: Any] {
+    let session = UUID().uuidString
+    if let root = try? undoRootDir() {
+        removeDirectoryIfExists(root)
+    }
+    pruneExpiredPasteStaging()
+    let state = SessionState(session: session, selected: [], confirmClear: false, undoBatches: [])
+    try saveState(state)
+    touchHeartbeat(session)
+    launchSpaceHelper(session: session)
+    return [
+        "alfredworkflow": [
+            "arg": "",
+            "variables": ["clipSession": session]
+        ]
+    ]
+}
+
+// MARK: - Actions (Toggle, Delete, Undo, Clean All)
+
+private func moveFileSafe(from src: String, to dst: String) {
+    guard fm.fileExists(atPath: src) else { return }
+    if fm.fileExists(atPath: dst) {
+        try? fm.removeItem(atPath: dst)
+    }
+    do {
+        try fm.moveItem(atPath: src, toPath: dst)
+    } catch {
+        if (try? fm.copyItem(atPath: src, toPath: dst)) != nil {
+            try? fm.removeItem(atPath: src)
+        }
+    }
+}
+
+private func performDelete(keys: [String]?, state: inout SessionState) throws {
+    let db = try ClipDB(readOnly: false)
+    let isClearAll = (keys == nil)
+    let undoRows = db.fetchUndoRows(keys: keys)
+
+    let batchID = UUID().uuidString
+    let batchDir = try sessionUndoDir(state.session) + "/" + batchID
+    try fm.createDirectory(atPath: batchDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    if !undoRows.isEmpty {
+        let rowsData = try JSONEncoder().encode(undoRows)
+        try rowsData.write(to: URL(fileURLWithPath: batchDir + "/rows.json"), options: .atomic)
+    }
+
+    try db.deleteRows(keys: keys)
+
+    let tokens = undoRows.compactMap(\.dataHash).filter { isValidToken($0) }
+    if isClearAll {
+        let dataDir = mediaDirPath()
+        if let entries = try? fm.contentsOfDirectory(atPath: dataDir) {
+            for name in entries where isValidToken(name) {
+                moveFileSafe(from: dataDir + "/" + name, to: batchDir + "/" + name)
+            }
+        }
+    } else if !tokens.isEmpty {
+        let stillUsed = db.usedTokens(among: tokens)
+        for token in Set(tokens) where !stillUsed.contains(token) {
+            if let src = mediaPath(token) {
+                moveFileSafe(from: src, to: batchDir + "/" + token)
+            }
+        }
+    }
+
+    if !undoRows.isEmpty {
+        state.undoBatches.append(UndoBatchMeta(id: batchID, count: undoRows.count, isClearAll: isClearAll))
+    } else {
+        try? fm.removeItem(atPath: batchDir)
+    }
+
+    if isClearAll {
+        state.selected = []
+        state.confirmClear = false
+        if let stagingRoot = try? pasteStagingRootDir() {
+            removeDirectoryIfExists(stagingRoot)
+        }
+        if let iconsRoot = try? iconCacheDir() {
+            removeDirectoryIfExists(iconsRoot)
+        }
+    } else if let keys = keys {
+        let removed = Set(keys)
+        state.selected.removeAll { removed.contains($0) }
+        state.confirmClear = false
+    }
+    try saveState(state)
+}
+
+private func performUndo(state: inout SessionState) throws {
+    guard let last = state.undoBatches.popLast() else { return }
+    let batchDir = try sessionUndoDir(state.session) + "/" + last.id
+    let rowsURL = URL(fileURLWithPath: batchDir + "/rows.json")
+    if let data = try? Data(contentsOf: rowsURL),
+       let rows = try? JSONDecoder().decode([UndoRow].self, from: data) {
+        let dataDir = mediaDirPath()
+        if !fm.fileExists(atPath: dataDir) {
+            try? fm.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        }
+        if let files = try? fm.contentsOfDirectory(atPath: batchDir) {
+            for name in files where name != "rows.json" && isValidToken(name) {
+                let dst = dataDir + "/" + name
+                if !fm.fileExists(atPath: dst) {
+                    moveFileSafe(from: batchDir + "/" + name, to: dst)
+                }
+            }
+        }
+        let db = try ClipDB(readOnly: false)
+        try db.restoreRows(rows)
+    }
+    try? fm.removeItem(atPath: batchDir)
+    state.confirmClear = false
+    try saveState(state)
+}
+
+private func clearCommandSearchBoxIfNeeded() {
+    guard let alfred = NSRunningApplication.runningApplications(withBundleIdentifier: "com.runningwithcrayons.Alfred").first else {
+        return
+    }
+    let axApp = AXUIElementCreateApplication(alfred.processIdentifier)
+    var focused: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+          let element = focused else {
+        return
+    }
+    let axElement = element as! AXUIElement
+    var valRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axElement, kAXValueAttribute as CFString, &valRef) == .success,
+          let text = valRef as? String else {
+        return
+    }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let isCommandQuery = trimmed.range(
+        of: "^(?:[:：](?:清空.*|撤销.*|恢复.*|清理.*|clean.*|clear.*|undo.*|qk|cx)?|clean(?:\\s+all)?|clear(?:\\s+all)?|清空(?:全部)?|undo|撤销)$",
+        options: [.regularExpression, .caseInsensitive]
+    ) != nil
+    if isCommandQuery {
+        AXUIElementSetAttributeValue(axElement, kAXValueAttribute as CFString, "" as CFTypeRef)
+    }
+}
+
+private func handleAction(input: String, action: String) throws {
+    var state = try loadActiveState()
+    _ = consumeFreshIntent(expectedSession: state.session)
+    switch action {
+    case "toggle":
+        state.confirmClear = false
+        guard isValidKey(input) else { return }
+        if let idx = state.selected.firstIndex(of: input) {
+            state.selected.remove(at: idx)
+        } else {
+            let db = try ClipDB(readOnly: true)
+            guard !db.findEntries(keys: [input]).isEmpty else { return }
+            state.selected.append(input)
+        }
+        try saveState(state)
+
+    case "delete":
+        guard isValidKey(input) else { return }
+        try performDelete(keys: [input], state: &state)
+
+    case "delete_selected":
+        guard !state.selected.isEmpty else { return }
+        let targets = state.selected
+        try performDelete(keys: targets, state: &state)
+
+    case "ask_clear":
+        state.confirmClear = true
+        try saveState(state)
+
+    case "cancel_clear":
+        state.confirmClear = false
+        try saveState(state)
+        clearCommandSearchBoxIfNeeded()
+
+    case "clear_all":
+        try performDelete(keys: nil, state: &state)
+
+    case "undo":
+        try performUndo(state: &state)
+        clearCommandSearchBoxIfNeeded()
+
+    default:
+        break
+    }
+}
+
+// MARK: - Paste Engine
+
+private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
+    let items: [NSPasteboardItem]
+    if kind == 2 {
+        let urls: [URL] = try paths.map { path in
+            guard path.hasPrefix("/"), fm.fileExists(atPath: path) else {
+                throw ClipError.message("有文件已移动或删除，请重新选择。")
+            }
+            return URL(fileURLWithPath: path)
+        }
+        items = urls.map { url in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            return item
+        }
+    } else if paths.count == 1 {
+        let path = paths[0]
+        let tiff = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+        guard let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw ClipError.message("无法读取图片内容，请重新选择。")
+        }
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        item.setData(tiff, forType: .tiff)
+        items = [item]
+    } else {
+        pruneExpiredPasteStaging()
+        let batchDir = try pasteStagingRootDir() + "/" + UUID().uuidString
+        try fm.createDirectory(atPath: batchDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stamp = Int(Date().timeIntervalSince1970)
+        items = try paths.enumerated().map { index, path in
+            let tiff = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+            guard let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:]) else {
+                throw ClipError.message("无法读取图片内容，请重新选择。")
+            }
+            let fileURL = URL(fileURLWithPath: "\(batchDir)/Clipboard-\(stamp)-\(index + 1).png")
+            try png.write(to: fileURL, options: .atomic)
+            let item = NSPasteboardItem()
+            item.setString(fileURL.absoluteString, forType: .fileURL)
+            return item
+        }
+    }
+
+    items.first?.setData(Data(), forType: transientType)
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    guard pasteboard.writeObjects(items) else {
+        throw ClipError.message("无法写入\(kindNames[kind] ?? "媒体")剪贴板，请重新选择。")
+    }
+    if items.count > 1 {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+    }
+}
+
+private func workflowOutput(arg: String, clipReady: String) -> [String: Any] {
+    [
+        "alfredworkflow": [
+            "arg": arg,
+            "variables": ["clipReady": clipReady]
+        ]
+    ]
+}
+
+private func cleanupSessionFiles(_ session: String) {
+    if let p = try? statePath() { try? fm.removeItem(atPath: p) }
+    if let p = try? heartbeatPath() { try? fm.removeItem(atPath: p) }
+    if let p = try? intentPath() { try? fm.removeItem(atPath: p) }
+    if let dir = try? sessionUndoDir(session) { removeDirectoryIfExists(dir) }
+}
+
+private final class LazyImageProvider: NSObject, NSPasteboardItemDataProvider {
+    let png: Data
+    let tiff: Data
+    var armed = false
+    var lastReadAt: Date?
+
+    init(png: Data, tiff: Data) {
+        self.png = png
+        self.tiff = tiff
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if armed {
+            lastReadAt = Date()
+        }
+        if type == .png {
+            item.setData(png, forType: .png)
+        } else if type == .tiff {
+            item.setData(tiff, forType: .tiff)
+        }
+    }
+}
+
+private func writeEagerImage(_ img: (png: Data, tiff: Data), to pasteboard: NSPasteboard) -> Bool {
+    pasteboard.clearContents()
+    let item = NSPasteboardItem()
+    item.setData(img.png, forType: .png)
+    item.setData(img.tiff, forType: .tiff)
+    item.setData(Data(), forType: transientType)
+    return pasteboard.writeObjects([item])
+}
+
+private func postCmdV() {
+    if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true) {
+        down.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+    }
+    usleep(20_000)
+    if let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+        up.flags = .maskCommand
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+private func alfredWindowCount() -> Int {
+    guard let alfred = NSRunningApplication.runningApplications(withBundleIdentifier: "com.runningwithcrayons.Alfred").first else {
+        return 0
+    }
+    let axApp = AXUIElementCreateApplication(alfred.processIdentifier)
+    var wins: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &wins) == .success,
+          let arr = wins as? [AXUIElement] else {
+        return 0
+    }
+    return arr.count
+}
+
+private func handlePasteSequence(targetPID: pid_t, paths: [String]) {
+    var encoded: [(png: Data, tiff: Data)] = []
+    for path in paths {
+        guard let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            return
+        }
+        encoded.append((png, tiff))
+    }
+    guard !encoded.isEmpty else { return }
+
+    let hideDeadline = Date(timeIntervalSinceNow: 1.2)
+    while alfredWindowCount() > 0 && Date() < hideDeadline {
+        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+    }
+    RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.06))
+
+    let pasteboard = NSPasteboard.general
+    var hasUnmaterializedLazy = false
+    var lastPasted: (png: Data, tiff: Data)?
+
+    for (index, img) in encoded.enumerated() {
+        if targetPID > 0,
+           let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           frontPID != targetPID {
+            break
+        }
+
+        let isLast = (index == encoded.count - 1)
+        if isLast {
+            guard writeEagerImage(img, to: pasteboard) else { break }
+            hasUnmaterializedLazy = false
+            lastPasted = img
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.04))
+            postCmdV()
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.15))
+        } else {
+            pasteboard.clearContents()
+            let provider = LazyImageProvider(png: img.png, tiff: img.tiff)
+            let item = NSPasteboardItem()
+            item.setData(Data(), forType: transientType)
+            item.setDataProvider(provider, forTypes: [.png, .tiff])
+            guard pasteboard.writeObjects([item]) else { break }
+            hasUnmaterializedLazy = true
+            lastPasted = img
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.04))
+
+            provider.armed = true
+            let postTime = Date()
+            postCmdV()
+
+            let maxWait = Date(timeIntervalSinceNow: 1.2)
+            while Date() < maxWait {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+                let now = Date()
+                if let readAt = provider.lastReadAt,
+                   now.timeIntervalSince(postTime) >= 0.25,
+                   now.timeIntervalSince(readAt) >= 0.18 {
+                    break
+                }
+            }
+        }
+    }
+
+    // Never leave a dangling lazy provider owned by an exiting process.
+    if hasUnmaterializedLazy, let img = lastPasted {
+        _ = writeEagerImage(img, to: pasteboard)
+    }
+}
+
+private func launchPasteSequence(targetPID: pid_t, paths: [String]) {
+    let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    guard fm.isExecutableFile(atPath: selfPath) else { return }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: selfPath)
+    proc.arguments = ["paste-seq", String(targetPID)] + paths
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try? proc.run()
+}
+
+private func handlePaste(input: String, command: String) -> [String: Any] {
+    do {
+        let state = try loadActiveState()
+        if command == "paste", let intent = consumeFreshIntent(expectedSession: state.session) {
+            if intent == "toggle" {
+                if isValidKey(input) {
+                    try handleAction(input: input, action: "toggle")
+                }
+                return workflowOutput(arg: "", clipReady: "stay")
+            }
+            if intent == "delete" {
+                if !state.selected.isEmpty {
+                    try handleAction(input: input, action: "delete_selected")
+                } else if isValidKey(input) {
+                    try handleAction(input: input, action: "delete")
+                }
+                return workflowOutput(arg: "", clipReady: "stay")
+            }
+        }
+        let copyOnly = (command == "copy")
+        let pathsOnly = (command == "paste_paths")
+        let targetKeys = (!copyOnly && !state.selected.isEmpty) ? state.selected : [input]
+        guard !targetKeys.isEmpty, targetKeys.allSatisfy(isValidKey) else {
+            throw ClipError.message("请先选择要粘贴的条目。")
+        }
+        let db = try ClipDB(readOnly: true)
+        let rows = db.findEntries(keys: targetKeys)
+        guard rows.count == targetKeys.count, let first = rows.first else {
+            throw ClipError.message("条目已从 Alfred 历史移除，请重新选择。")
+        }
+        let kind = first.kind
+        guard rows.allSatisfy({ $0.kind == kind }) else {
+            throw ClipError.message("跨类型条目仅支持批量删除，取消异类后可合并粘贴。")
+        }
+
+        let output: [String: Any]
+        if pathsOnly {
+            guard kind == 2 else {
+                throw ClipError.message("仅文件条目支持粘贴路径。")
+            }
+            var seen: Set<String> = []
+            var finalPaths: [String] = []
+            for row in rows {
+                guard let path = mediaPath(row.token) else { continue }
+                for filePath in readFilePaths(path) where seen.insert(filePath).inserted {
+                    finalPaths.append(filePath)
+                }
+            }
+            guard !finalPaths.isEmpty else {
+                throw ClipError.message("无法读取文件路径，请重新选择。")
+            }
+            output = workflowOutput(arg: finalPaths.joined(separator: "\n"), clipReady: "1")
+        } else if kind == 0 {
+            let joined = rows.map(\.clip).joined(separator: "\n")
+            output = workflowOutput(arg: joined, clipReady: "1")
+        } else {
+            var paths: [String] = []
+            for row in rows {
+                guard let path = mediaPath(row.token) else {
+                    throw ClipError.message("\(kindNames[kind] ?? "媒体")已从 Alfred 历史移除。")
+                }
+                if kind == 1 {
+                    guard fm.fileExists(atPath: path) else {
+                        throw ClipError.message("图片已从 Alfred 历史移除。")
+                    }
+                    paths.append(path)
+                } else {
+                    let group = readFilePaths(path)
+                    guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
+                        throw ClipError.message("有文件已移动或删除，请重新选择。")
+                    }
+                    paths.append(contentsOf: group)
+                }
+            }
+            var finalPaths: [String] = []
+            if kind == 2 {
+                var seen: Set<String> = []
+                for p in paths where seen.insert(p).inserted { finalPaths.append(p) }
+            } else {
+                finalPaths = paths
+            }
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let isFinder = (frontApp?.bundleIdentifier == "com.apple.finder")
+            if kind == 1 && finalPaths.count > 1 && !copyOnly && !isFinder {
+                let targetPID: pid_t = (frontApp?.bundleIdentifier == "com.runningwithcrayons.Alfred")
+                    ? 0
+                    : (frontApp?.processIdentifier ?? 0)
+                launchPasteSequence(targetPID: targetPID, paths: finalPaths)
+                output = workflowOutput(arg: "", clipReady: "media-seq")
+            } else {
+                try writeMediaToPasteboard(kind: kind, paths: finalPaths)
+                output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
+            }
+        }
+
+        cleanupSessionFiles(state.session)
+        return output
+    } catch let ClipError.message(msg) {
+        return workflowOutput(arg: msg, clipReady: "0")
+    } catch {
+        return workflowOutput(arg: "条目已不可用，请重新打开历史并选择。", clipReady: "0")
+    }
+}
+
+// MARK: - List & Command Palette Rendering
+
+private func buildItem(
+    uid: String,
+    title: String,
+    subtitle: String,
+    arg: String = "",
+    valid: Bool = true,
+    autocomplete: String? = nil,
+    iconPath: String? = nil,
+    iconIsFileIcon: Bool = false,
+    quicklookURL: String? = nil,
+    text: [String: String]? = nil,
+    variables: [String: String]? = nil,
+    mods: [String: Any]? = nil
+) -> [String: Any] {
+    var item: [String: Any] = [
+        "uid": uid,
+        "title": title,
+        "subtitle": subtitle,
+        "arg": arg,
+        "valid": valid
+    ]
+    if let autocomplete = autocomplete { item["autocomplete"] = autocomplete }
+    if let iconPath = iconPath {
+        item["icon"] = iconIsFileIcon ? ["type": "fileicon", "path": iconPath] : ["path": iconPath]
+    }
+    if let quicklookURL = quicklookURL { item["quicklookurl"] = quicklookURL }
+    if let text = text { item["text"] = text }
+    if let variables = variables { item["variables"] = variables }
+    if let mods = mods { item["mods"] = mods }
+    return item
+}
+
+private func renderCommandPalette(search: String, summary: CountSummary, state: SessionState, iconsDir: String) -> [[String: Any]] {
+    let rawCmd = String(search.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let disabledMods: [String: Any] = ["cmd": ["valid": false], "ctrl": ["valid": false]]
+
+    struct PaletteEntry {
+        let keys: [String]
+        let item: [String: Any]
+    }
+
+    var entries: [PaletteEntry] = []
+
+    func addFilter(uid: String, title: String, subtitle: String, autocomplete: String, iconKind: String, keys: [String]) {
+        let icon = renderIconPath(for: IconSpec(id: uid, kind: iconKind, path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+        entries.append(PaletteEntry(
+            keys: keys,
+            item: buildItem(
+                uid: uid,
+                title: title,
+                subtitle: subtitle,
+                valid: false,
+                autocomplete: autocomplete,
+                iconPath: icon,
+                mods: disabledMods
+            )
+        ))
+    }
+
+    addFilter(uid: "clipselect-cmd-text", title: ":文字", subtitle: "仅看文字与链接 · \(summary.text) 条", autocomplete: ":文字 ", iconKind: "text", keys: ["文字", "text", "wz", "w"])
+    addFilter(uid: "clipselect-cmd-image", title: ":图片", subtitle: "仅看图片 · \(summary.image) 张", autocomplete: ":图片 ", iconKind: "image", keys: ["图片", "image", "img", "tp", "t"])
+    addFilter(uid: "clipselect-cmd-file", title: ":文件", subtitle: "仅看文件 · \(summary.file) 条", autocomplete: ":文件 ", iconKind: "file", keys: ["文件", "file", "wj", "f"])
+
+    if !state.selected.isEmpty {
+        let uid = "clipselect-cmd-delete-selected"
+        let icon = renderIconPath(for: IconSpec(id: uid, kind: "delete", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+        entries.append(PaletteEntry(
+            keys: ["删除", "删除所选", "del", "delete", "sc"],
+            item: buildItem(
+                uid: uid,
+                title: ":删除所选  ·  \(state.selected.count) 条",
+                subtitle: "批量删除已勾选的历史条目 · ⌘Z 可撤销",
+                arg: "selected",
+                valid: true,
+                iconPath: icon,
+                variables: ["clipCommand": "manage", "clipAction": "delete_selected"],
+                mods: disabledMods
+            )
+        ))
+    }
+
+    if let last = state.undoBatches.last {
+        let uid = "clipselect-cmd-undo"
+        let icon = renderIconPath(for: IconSpec(id: uid, kind: "undo", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+        entries.append(PaletteEntry(
+            keys: ["撤销", "恢复", "undo", "cx", "u"],
+            item: buildItem(
+                uid: uid,
+                title: ":撤销  ·  恢复 \(last.count) 条历史",
+                subtitle: "撤销上次\(last.isClearAll ? "清空" : "删除")（快捷键 ⌘Z）",
+                arg: "undo",
+                valid: true,
+                iconPath: icon,
+                variables: ["clipCommand": "manage", "clipAction": "undo"],
+                mods: disabledMods
+            )
+        ))
+    }
+
+    if summary.total > 0 {
+        let uid = "clipselect-cmd-clear"
+        let icon = renderIconPath(for: IconSpec(id: uid, kind: "clear", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+        let detail = summary.breakdown.isEmpty ? "" : "（\(summary.breakdown)）"
+        entries.append(PaletteEntry(
+            keys: ["清空", "清空全部", "清理", "clean", "clean all", "clear", "qk", "c"],
+            item: buildItem(
+                uid: uid,
+                title: ":清空  ·  清空全部历史（共 \(summary.total) 条）",
+                subtitle: "清空全部剪贴板历史\(detail) · 回车二次确认",
+                arg: "ask",
+                valid: true,
+                iconPath: icon,
+                variables: ["clipCommand": "manage", "clipAction": "ask_clear"],
+                mods: disabledMods
+            )
+        ))
+    }
+
+    if rawCmd.isEmpty {
+        return entries.map(\.item)
+    }
+    return entries.filter { entry in
+        entry.keys.contains { $0.hasPrefix(rawCmd) || $0.contains(rawCmd) }
+    }.map(\.item)
+}
+
+private func parseCategoryKind(_ label: String) -> Int? {
+    switch label.lowercased() {
+    case "文字", "text": return 0
+    case "图片", "image", "img": return 1
+    case "文件", "file": return 2
+    default: return nil
+    }
+}
+
+private func handleList(query: String) -> [String: Any] {
+    do {
+        var state = try loadActiveState()
+        touchHeartbeat(state.session)
+        let db = try ClipDB(readOnly: true)
+        let summary = db.countSummary()
+        let iconsDir = try iconCacheDir()
+
+        func response(_ items: [[String: Any]]) -> [String: Any] {
+            [
+                "skipknowledge": true,
+                "rerun": 0.15,
+                "variables": ["clipSession": state.session],
+                "items": items
+            ]
+        }
+
+        // 1. Clean All two-step confirmation view
+        if state.confirmClear {
+            if summary.total == 0 {
+                state.confirmClear = false
+                try? saveState(state)
+            } else {
+                let clearIcon = renderIconPath(for: IconSpec(id: "confirm-clear", kind: "clear", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+                let cancelIcon = renderIconPath(for: IconSpec(id: "cancel-clear", kind: "cancel", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+                let disabledMods: [String: Any] = ["cmd": ["valid": false], "ctrl": ["valid": false], "alt": ["valid": false]]
+                let breakdownPrefix = summary.breakdown.isEmpty ? "" : summary.breakdown + " · "
+                return response([
+                    buildItem(
+                        uid: "clipselect-confirm-clear",
+                        title: "确认清空全部剪贴板历史  ·  共 \(summary.total) 条",
+                        subtitle: "\(breakdownPrefix)关闭窗口前可按 ⌘Z 撤销，回车立即清空",
+                        arg: "all",
+                        valid: true,
+                        iconPath: clearIcon,
+                        variables: ["clipCommand": "manage", "clipAction": "clear_all"],
+                        mods: disabledMods
+                    ),
+                    buildItem(
+                        uid: "clipselect-cancel-clear",
+                        title: "取消清空",
+                        subtitle: "返回剪贴板历史 · 或按 Esc 退出",
+                        arg: "cancel",
+                        valid: true,
+                        iconPath: cancelIcon,
+                        variables: ["clipCommand": "manage", "clipAction": "cancel_clear"],
+                        mods: disabledMods
+                    )
+                ])
+            }
+        }
+
+        // 2. Empty history (with instant post-clear Undo rescue!)
+        if summary.total == 0 {
+            if let last = state.undoBatches.last {
+                let undoIcon = renderIconPath(for: IconSpec(id: "empty-undo", kind: "undo", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+                return response([
+                    buildItem(
+                        uid: "clipselect-undo-empty",
+                        title: "已清空 \(last.count) 条历史  ·  按 ⌘Z 或回车撤销",
+                        subtitle: "按 Esc 关闭窗口后将彻底清除临时备份",
+                        arg: "undo",
+                        valid: true,
+                        iconPath: undoIcon,
+                        variables: ["clipCommand": "manage", "clipAction": "undo"],
+                        mods: ["cmd": ["valid": false], "ctrl": ["valid": false]]
+                    )
+                ])
+            }
+            let emptyIcon = renderIconPath(for: IconSpec(id: "empty", kind: "empty", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+            return response([
+                buildItem(
+                    uid: "clipselect-empty",
+                    title: "剪贴板历史为空",
+                    subtitle: "复制文字、图片或文件后，就会出现在这里",
+                    valid: false,
+                    iconPath: emptyIcon
+                )
+            ])
+        }
+
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 3. Parse category filter (:文字 / :图片 / :文件 / :text / :image / :file) vs Command Palette (:)
+        var categoryKind: Int? = nil
+        var term = search
+        let searchRange = NSRange(search.startIndex..., in: search)
+        if let match = categoryFilterRegex.firstMatch(in: search, range: searchRange),
+           let fullRange = Range(match.range, in: search),
+           let kindRange = Range(match.range(at: 1), in: search),
+           let parsedKind = parseCategoryKind(String(search[kindRange])) {
+            categoryKind = parsedKind
+            term = String(search[fullRange.upperBound...])
+        } else if search.hasPrefix(":") || search.hasPrefix("：") {
+            let palette = renderCommandPalette(search: search, summary: summary, state: state, iconsDir: iconsDir)
+            if !palette.isEmpty {
+                return response(palette)
+            }
+        }
+
+        let normalizedTerm = term.precomposedStringWithCanonicalMapping.lowercased()
+        let wantsClear = search.range(of: "^(clean(\\s+all)?|clear(\\s+all)?|清空(全部)?)$", options: [.regularExpression, .caseInsensitive]) != nil
+        let wantsUndo = search.range(of: "^(undo|撤销)$", options: [.regularExpression, .caseInsensitive]) != nil
+
+        // 4. Prune deleted keys from state.selected and determine multi-select capabilities
+        var selectedRows: [ClipRow] = []
+        if !state.selected.isEmpty {
+            selectedRows = db.findEntries(keys: state.selected)
+            let existingSet = Set(selectedRows.map(\.key))
+            let pruned = state.selected.filter { existingSet.contains($0) }
+            if pruned.count != state.selected.count {
+                state.selected = pruned
+                try? saveState(state)
+            }
+        }
+        let picking = !state.selected.isEmpty
+        let selectedKinds = Set(selectedRows.map(\.kind))
+        let allSelectedAvailable = selectedRows.allSatisfy { !describeEntry($0).unavailable }
+        let canPasteSelected = picking && selectedKinds.count == 1 && allSelectedAvailable
+        let canPasteSelectedPaths = picking && selectedKinds == [2] && selectedRows.contains { !describeEntry($0).paths.isEmpty }
+
+        // 5. Query and render clipboard items
+        let rows = db.queryEntries(categoryKind: categoryKind, term: normalizedTerm, limit: normalizedTerm.isEmpty ? 75 : nil)
+        var items: [[String: Any]] = []
+
+        for row in rows {
+            let view = describeEntry(row)
+            if row.kind != 0 && !normalizedTerm.isEmpty {
+                let haystacks = [kindNames[row.kind] ?? "", view.title] + view.names
+                let matched = haystacks.contains { $0.precomposedStringWithCanonicalMapping.lowercased().contains(normalizedTerm) }
+                if !matched { continue }
+            }
+
+            let order = (state.selected.firstIndex(of: row.key).map { $0 + 1 }) ?? 0
+            let metadata = [view.label, view.detail, row.source, relativeTime(row.stamp)].filter { !$0.isEmpty }.joined(separator: " · ")
+
+            let hint: String
+            if view.unavailable {
+                hint = view.missing > 0 ? "\(view.missing) 项已移动或删除" : "原内容已不可用"
+            } else if picking {
+                let totalSel = state.selected.count
+                let prefix = order > 0 ? "已选 \(order)/\(totalSel)" : "已选 \(totalSel) 项"
+                if canPasteSelected {
+                    let pasteHint = canPasteSelectedPaths ? "↵ 粘贴 · ⇧↵ 贴路径" : "↵ 粘贴"
+                    hint = order > 0
+                        ? "\(prefix) · \(pasteHint) · ⌘⌫ 删除"
+                        : "\(prefix) · 空格勾选 · \(pasteHint) · ⌘⌫ 删除"
+                } else if selectedKinds.count > 1 {
+                    hint = "\(prefix)（跨类型）· ⌘⌫ 批量删除"
+                } else if canPasteSelectedPaths {
+                    hint = "\(prefix)（含失效文件）· ⇧↵ 贴路径 · ⌘⌫ 删除"
+                } else {
+                    hint = "\(prefix)（含失效项）· ⌘⌫ 批量删除"
+                }
+            } else {
+                hint = ""
+            }
+            let subtitle = hint.isEmpty ? metadata : "\(hint)　·　\(metadata)"
+
+            let itemValid = picking ? canPasteSelected : !view.unavailable
+            let itemVariables = ["clipCommand": "paste"]
+
+            var mods: [String: Any] = [
+                "cmd": [
+                    "valid": true,
+                    "subtitle": order > 0 ? "取消勾选（空格）" : "勾选这条（空格）",
+                    "variables": ["clipCommand": "toggle"]
+                ],
+                "ctrl": [
+                    "valid": true,
+                    "subtitle": picking
+                        ? "删除已选的 \(state.selected.count) 条历史（⌘Z 可撤销）"
+                        : "删除这条历史（⌘Z 可撤销）",
+                    "variables": ["clipCommand": "manage", "clipAction": picking ? "delete_selected" : "delete"]
+                ]
+            ]
+            if row.kind != 0 && !picking {
+                mods["alt"] = [
+                    "valid": !view.unavailable,
+                    "subtitle": view.unavailable ? hint : "复制原\(kindNames[row.kind] ?? "媒体") · 稍后按 ⌘V 粘贴",
+                    "variables": ["clipCommand": "copy"]
+                ]
+            }
+            if canPasteSelectedPaths {
+                mods["shift"] = [
+                    "valid": true,
+                    "subtitle": "按勾选顺序粘贴已选 \(state.selected.count) 项的文件路径文本",
+                    "variables": ["clipCommand": "paste_paths"]
+                ]
+            } else if !picking && row.kind == 2 {
+                mods["shift"] = [
+                    "valid": !view.paths.isEmpty,
+                    "subtitle": view.paths.count > 1 ? "粘贴这 \(view.paths.count) 个文件的路径文本" : "粘贴文件路径文本",
+                    "variables": ["clipCommand": "paste_paths"]
+                ]
+            }
+
+            let uid = "clipselect-\(row.key)"
+            let renderedIcon = renderIconPath(
+                for: IconSpec(id: uid, kind: view.iconKind, path: view.iconPath, order: order, picking: picking, disabled: view.unavailable),
+                cacheDir: iconsDir
+            )
+            let copyText = row.kind == 0 ? row.clip : (view.paths.isEmpty ? view.title : view.paths.joined(separator: "\n"))
+            var textPayload: [String: String] = ["copy": copyText]
+            if row.kind == 0 { textPayload["largetype"] = row.clip }
+
+            items.append(buildItem(
+                uid: uid,
+                title: view.title,
+                subtitle: subtitle,
+                arg: row.key,
+                valid: itemValid,
+                iconPath: renderedIcon ?? view.iconPath,
+                iconIsFileIcon: renderedIcon == nil && view.iconIsFileIcon,
+                quicklookURL: view.quicklookURL,
+                text: textPayload,
+                variables: itemVariables,
+                mods: mods
+            ))
+            if items.count == 75 { break }
+        }
+
+        // 6. Contextual top command only when user explicitly typed clean/undo keywords
+        if !picking && wantsClear {
+            let icon = renderIconPath(for: IconSpec(id: "clear-all", kind: "clear", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+            let detail = summary.breakdown.isEmpty ? "" : "（\(summary.breakdown)）"
+            items.insert(buildItem(
+                uid: "clipselect-clear-all",
+                title: "清空全部历史…",
+                subtitle: "共 \(summary.total) 条\(detail) · 回车进入二次确认",
+                arg: "ask",
+                valid: true,
+                iconPath: icon,
+                variables: ["clipCommand": "manage", "clipAction": "ask_clear"],
+                mods: ["cmd": ["valid": false], "ctrl": ["valid": false]]
+            ), at: 0)
+        } else if !picking && wantsUndo, let last = state.undoBatches.last {
+            let icon = renderIconPath(for: IconSpec(id: "undo-top", kind: "undo", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+            items.insert(buildItem(
+                uid: "clipselect-undo-top",
+                title: "撤销上次\(last.isClearAll ? "清空" : "删除")  ·  恢复 \(last.count) 条历史",
+                subtitle: "回车或按 ⌘Z 立即恢复",
+                arg: "undo",
+                valid: true,
+                iconPath: icon,
+                variables: ["clipCommand": "manage", "clipAction": "undo"],
+                mods: ["cmd": ["valid": false], "ctrl": ["valid": false]]
+            ), at: 0)
+        }
+
+        if items.isEmpty {
+            let emptyIcon = renderIconPath(for: IconSpec(id: "nomatch", kind: "empty", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
+            items.append(buildItem(
+                uid: "clipselect-empty",
+                title: "没有找到匹配内容",
+                subtitle: "输入 : 打开命令面板（:文字 / :图片 / :文件 / :清空）",
+                valid: false,
+                iconPath: emptyIcon,
+                mods: ["cmd": ["valid": false], "ctrl": ["valid": false]]
+            ))
+        }
+
+        return response(items)
+    } catch ClipError.missingDatabase {
+        return [
+            "items": [
+                [
+                    "title": "未找到 Alfred 剪贴板历史数据库",
+                    "subtitle": "请先在 Alfred Preferences → Features → Clipboard History 中开启剪贴板历史",
+                    "valid": false
+                ]
+            ]
+        ]
+    } catch {
+        return [
+            "items": [
+                [
+                    "title": "无法读取 Alfred 剪贴板历史",
+                    "subtitle": "请重新打开剪贴板多选工作流",
+                    "valid": false
+                ]
+            ]
+        ]
+    }
+}
+
+// MARK: - CLI Entrypoint
+
+private func writeJSON(_ object: Any) {
+    if let data = try? JSONSerialization.data(withJSONObject: object, options: []) {
+        FileHandle.standardOutput.write(data)
+    }
+}
+
+let args = CommandLine.arguments
+let mode = args.count > 1 ? args[1] : "list"
+let input = args.count > 2 ? args[2] : ""
+let command = args.count > 3 ? args[3] : "paste"
+
+switch mode {
+case "start":
+    if let output = try? handleStart() {
+        writeJSON(output)
+    }
+case "list":
+    writeJSON(handleList(query: input))
+case "toggle":
+    try? handleAction(input: input, action: "toggle")
+case "action":
+    try? handleAction(input: input, action: command)
+case "paste":
+    writeJSON(handlePaste(input: input, command: command))
+case "paste-seq":
+    let targetPID = pid_t(Int32(input) ?? 0)
+    let paths = Array(args.dropFirst(3))
+    handlePasteSequence(targetPID: targetPID, paths: paths)
+default:
+    break
+}

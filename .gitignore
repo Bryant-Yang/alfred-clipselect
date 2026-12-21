@@ -1,0 +1,5 @@
+.DS_Store
+dist/
+*.alfredworkflow
+*.o
+*.dSYM/
