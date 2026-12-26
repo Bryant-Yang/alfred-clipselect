@@ -5,10 +5,11 @@ Native Swift workflow that upgrades Alfred Clipboard History with zero-shift mul
 ## Features
 
 - **Zero-shift multi-select**: Press `Space` (or `⌘↵`) to check/uncheck items with numbered badges; row positions never jump.
-- **In-place batch paste**: Press `↵` from any row to paste all selected items in order:
-  - **Text**: Joined with newlines.
+- **In-place batch paste (including cross-type)**: Press `↵` from any row to paste all selected items in exact order:
+  - **Text**: Adjacent text items are joined with newlines into a single paste.
   - **Images**: Adaptive sequential native paste (`NSPasteboardItemDataProvider`) so multi-image paste works reliably in chat/Electron/web apps, or multi-file PNG paste in Finder.
   - **Files**: Native file paste (`↵`) or newline-separated full file paths (`⇧↵`).
+  - **Mixed (e.g. Image + Text, File + Text)**: Automatically sequenced via `paste-seq` in selection order (`⇧↵` converts any files in the mix into plain-text paths).
 - **Delete & Clean All with `⌘Z` Undo**:
   - Single delete or cross-type batch delete (`⌘⌫` / `⌃↵` / `fn+⌫`) with media reference counting.
   - Two-step Clean All confirmation (`:清空` / `clean all`).
@@ -21,8 +22,8 @@ Native Swift workflow that upgrades Alfred Clipboard History with zero-shift mul
 | Action | Shortcut |
 | --- | --- |
 | Open ClipSelect | Keyword `clip` (configurable) or your custom Hotkey (e.g. `⌃⌥V`) |
-| Paste current item / all selected same-type items | `↵` |
-| Paste file path(s) as plain text | `⇧↵` |
+| Paste current item / all selected items (including mixed types) | `↵` |
+| Paste with files converted to plain-text paths | `⇧↵` |
 | Select / unselect item | `Space` or `⌘↵` |
 | Delete current item / batch-delete selected items | `⌘⌫`, `⌃↵`, or `fn+⌫` |
 | Undo delete or Clean All (current session) | `⌘Z` |

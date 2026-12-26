@@ -180,6 +180,30 @@ private func pasteStagingRootDir() throws -> String {
     try cacheDir() + "/paste-staging"
 }
 
+private func pastePlanDir() throws -> String {
+    let dir = try cacheDir() + "/paste-plans"
+    if !fm.fileExists(atPath: dir) {
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    return dir
+}
+
+private func pruneExpiredPastePlans(maxAge: TimeInterval = 60) {
+    guard let root = try? pastePlanDir(),
+          let entries = try? fm.contentsOfDirectory(atPath: root) else {
+        return
+    }
+    let now = Date()
+    for name in entries {
+        let full = root + "/" + name
+        if let attrs = try? fm.attributesOfItem(atPath: full),
+           let mod = attrs[.modificationDate] as? Date,
+           now.timeIntervalSince(mod) > maxAge {
+            try? fm.removeItem(atPath: full)
+        }
+    }
+}
+
 private func pruneExpiredPasteStaging(maxAge: TimeInterval = 900) {
     guard let root = try? pasteStagingRootDir(),
           let entries = try? fm.contentsOfDirectory(atPath: root) else {
@@ -782,6 +806,7 @@ private func handleStart() throws -> [String: Any] {
         removeDirectoryIfExists(root)
     }
     pruneExpiredPasteStaging()
+    pruneExpiredPastePlans()
     let state = SessionState(session: session, selected: [], confirmClear: false, undoBatches: [])
     try saveState(state)
     touchHeartbeat(session)
@@ -857,6 +882,9 @@ private func performDelete(keys: [String]?, state: inout SessionState) throws {
         }
         if let iconsRoot = try? iconCacheDir() {
             removeDirectoryIfExists(iconsRoot)
+        }
+        if let cache = try? cacheDir() {
+            removeDirectoryIfExists(cache + "/paste-plans")
         }
     } else if let keys = keys {
         let removed = Set(keys)
@@ -1038,36 +1066,73 @@ private func cleanupSessionFiles(_ session: String) {
     if let dir = try? sessionUndoDir(session) { removeDirectoryIfExists(dir) }
 }
 
-private final class LazyImageProvider: NSObject, NSPasteboardItemDataProvider {
-    let png: Data
-    let tiff: Data
+private struct PasteStep: Codable {
+    let kind: String // "text" | "image" | "files"
+    let text: String?
+    let path: String?
+    let paths: [String]?
+}
+
+private enum PreparedStep {
+    case text(String)
+    case image(png: Data, tiff: Data)
+    case files([URL])
+}
+
+private final class LazyStepProvider: NSObject, NSPasteboardItemDataProvider {
+    let step: PreparedStep
     var armed = false
     var lastReadAt: Date?
 
-    init(png: Data, tiff: Data) {
-        self.png = png
-        self.tiff = tiff
+    init(_ step: PreparedStep) {
+        self.step = step
     }
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         if armed {
             lastReadAt = Date()
         }
-        if type == .png {
-            item.setData(png, forType: .png)
-        } else if type == .tiff {
-            item.setData(tiff, forType: .tiff)
+        switch step {
+        case .text(let str):
+            if type == .string {
+                item.setString(str, forType: .string)
+            }
+        case .image(let png, let tiff):
+            if type == .png {
+                item.setData(png, forType: .png)
+            } else if type == .tiff {
+                item.setData(tiff, forType: .tiff)
+            }
+        case .files:
+            break
         }
     }
 }
 
-private func writeEagerImage(_ img: (png: Data, tiff: Data), to pasteboard: NSPasteboard) -> Bool {
+private func writeEagerStep(_ step: PreparedStep, to pasteboard: NSPasteboard) -> Bool {
     pasteboard.clearContents()
-    let item = NSPasteboardItem()
-    item.setData(img.png, forType: .png)
-    item.setData(img.tiff, forType: .tiff)
-    item.setData(Data(), forType: transientType)
-    return pasteboard.writeObjects([item])
+    switch step {
+    case .text(let str):
+        let item = NSPasteboardItem()
+        item.setString(str, forType: .string)
+        item.setData(Data(), forType: transientType)
+        return pasteboard.writeObjects([item])
+    case .image(let png, let tiff):
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        item.setData(tiff, forType: .tiff)
+        item.setData(Data(), forType: transientType)
+        return pasteboard.writeObjects([item])
+    case .files(let urls):
+        guard !urls.isEmpty else { return false }
+        let items = urls.map { url -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            return item
+        }
+        items.first?.setData(Data(), forType: transientType)
+        return pasteboard.writeObjects(items)
+    }
 }
 
 private func postCmdV() {
@@ -1095,53 +1160,115 @@ private func alfredWindowCount() -> Int {
     return arr.count
 }
 
-private func handlePasteSequence(targetPID: pid_t, paths: [String]) {
-    var encoded: [(png: Data, tiff: Data)] = []
-    for path in paths {
-        guard let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else {
-            return
+private func pumpRunLoop(for duration: TimeInterval) {
+    let deadline = Date(timeIntervalSinceNow: duration)
+    while true {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        let before = Date()
+        RunLoop.current.run(mode: .default, before: deadline)
+        let after = deadline.timeIntervalSinceNow
+        if after > 0 && Date().timeIntervalSince(before) < 0.005 {
+            usleep(UInt32(min(after, 0.01) * 1_000_000))
         }
-        encoded.append((png, tiff))
     }
-    guard !encoded.isEmpty else { return }
+}
+
+private func handlePasteSequence(targetPID: pid_t, planPath: String) {
+    let planData = try? Data(contentsOf: URL(fileURLWithPath: planPath))
+    try? fm.removeItem(atPath: planPath)
+    guard let planData = planData,
+          let rawSteps = try? JSONDecoder().decode([PasteStep].self, from: planData),
+          !rawSteps.isEmpty else {
+        return
+    }
+
+    // Pre-encode all steps before pasting so there are zero I/O stalls between Cmd+V presses.
+    var prepared: [PreparedStep] = []
+    for step in rawSteps {
+        switch step.kind {
+        case "text":
+            if let text = step.text {
+                prepared.append(.text(text))
+            }
+        case "image":
+            guard let path = step.path,
+                  let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:]) else {
+                return
+            }
+            prepared.append(.image(png: png, tiff: tiff))
+        case "files":
+            guard let paths = step.paths, !paths.isEmpty else { return }
+            let urls = paths.filter { $0.hasPrefix("/") && fm.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+            guard urls.count == paths.count else { return }
+            prepared.append(.files(urls))
+        default:
+            break
+        }
+    }
+    guard !prepared.isEmpty else { return }
 
     let hideDeadline = Date(timeIntervalSinceNow: 1.2)
     while alfredWindowCount() > 0 && Date() < hideDeadline {
-        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+        pumpRunLoop(for: 0.015)
     }
-    RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.06))
+    pumpRunLoop(for: 0.06)
 
     let pasteboard = NSPasteboard.general
     var hasUnmaterializedLazy = false
-    var lastPasted: (png: Data, tiff: Data)?
+    var lastPasted: PreparedStep?
 
-    for (index, img) in encoded.enumerated() {
+    for (index, step) in prepared.enumerated() {
         if targetPID > 0,
            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
            frontPID != targetPID {
             break
         }
 
-        let isLast = (index == encoded.count - 1)
+        let isLast = (index == prepared.count - 1)
         if isLast {
-            guard writeEagerImage(img, to: pasteboard) else { break }
+            guard writeEagerStep(step, to: pasteboard) else { break }
             hasUnmaterializedLazy = false
-            lastPasted = img
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.04))
+            lastPasted = step
+            pumpRunLoop(for: 0.04)
             postCmdV()
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.15))
+            pumpRunLoop(for: 0.15)
+        } else if case .files = step {
+            // File URLs rely on eager write so AppKit synthesizes NSFilenamesPboardType cleanly.
+            guard writeEagerStep(step, to: pasteboard) else { break }
+            hasUnmaterializedLazy = false
+            lastPasted = step
+            pumpRunLoop(for: 0.04)
+            postCmdV()
+            pumpRunLoop(for: 0.35)
         } else {
+            let lazyTypes: [NSPasteboard.PasteboardType]
+            let minAfterPost: TimeInterval
+            let settleAfterRead: TimeInterval
+            switch step {
+            case .text:
+                lazyTypes = [.string]
+                minAfterPost = 0.15
+                settleAfterRead = 0.10
+            case .image:
+                lazyTypes = [.png, .tiff]
+                minAfterPost = 0.25
+                settleAfterRead = 0.18
+            case .files:
+                continue
+            }
+
             pasteboard.clearContents()
-            let provider = LazyImageProvider(png: img.png, tiff: img.tiff)
+            let provider = LazyStepProvider(step)
             let item = NSPasteboardItem()
             item.setData(Data(), forType: transientType)
-            item.setDataProvider(provider, forTypes: [.png, .tiff])
+            item.setDataProvider(provider, forTypes: lazyTypes)
             guard pasteboard.writeObjects([item]) else { break }
             hasUnmaterializedLazy = true
-            lastPasted = img
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.04))
+            lastPasted = step
+            pumpRunLoop(for: 0.04)
 
             provider.armed = true
             let postTime = Date()
@@ -1149,11 +1276,11 @@ private func handlePasteSequence(targetPID: pid_t, paths: [String]) {
 
             let maxWait = Date(timeIntervalSinceNow: 1.2)
             while Date() < maxWait {
-                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+                pumpRunLoop(for: 0.015)
                 let now = Date()
                 if let readAt = provider.lastReadAt,
-                   now.timeIntervalSince(postTime) >= 0.25,
-                   now.timeIntervalSince(readAt) >= 0.18 {
+                   now.timeIntervalSince(postTime) >= minAfterPost,
+                   now.timeIntervalSince(readAt) >= settleAfterRead {
                     break
                 }
             }
@@ -1161,21 +1288,83 @@ private func handlePasteSequence(targetPID: pid_t, paths: [String]) {
     }
 
     // Never leave a dangling lazy provider owned by an exiting process.
-    if hasUnmaterializedLazy, let img = lastPasted {
-        _ = writeEagerImage(img, to: pasteboard)
+    if hasUnmaterializedLazy, let step = lastPasted {
+        _ = writeEagerStep(step, to: pasteboard)
     }
 }
 
-private func launchPasteSequence(targetPID: pid_t, paths: [String]) {
+private func launchPasteSequence(targetPID: pid_t, steps: [PasteStep]) throws {
     let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
-    guard fm.isExecutableFile(atPath: selfPath) else { return }
+    guard fm.isExecutableFile(atPath: selfPath) else {
+        throw ClipError.message("无法启动多段粘贴任务。")
+    }
+    let dir = try pastePlanDir()
+    let planPath = dir + "/plan-" + UUID().uuidString + ".json"
+    let data = try JSONEncoder().encode(steps)
+    fm.createFile(atPath: planPath, contents: data, attributes: [.posixPermissions: 0o600])
+
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: selfPath)
-    proc.arguments = ["paste-seq", String(targetPID)] + paths
+    proc.arguments = ["paste-seq", String(targetPID), planPath]
     proc.standardInput = FileHandle.nullDevice
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
-    try? proc.run()
+    try proc.run()
+}
+
+private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [PasteStep] {
+    var coalesced: [PasteStep] = []
+
+    func appendText(_ value: String) {
+        if let last = coalesced.last, last.kind == "text", let prev = last.text {
+            coalesced[coalesced.count - 1] = PasteStep(kind: "text", text: prev + "\n" + value, path: nil, paths: nil)
+        } else {
+            coalesced.append(PasteStep(kind: "text", text: value, path: nil, paths: nil))
+        }
+    }
+
+    func appendFiles(_ group: [String]) {
+        if let last = coalesced.last, last.kind == "files", let prev = last.paths {
+            var seen = Set(prev)
+            var merged = prev
+            for p in group where seen.insert(p).inserted { merged.append(p) }
+            coalesced[coalesced.count - 1] = PasteStep(kind: "files", text: nil, path: nil, paths: merged)
+        } else {
+            var seen: Set<String> = []
+            var unique: [String] = []
+            for p in group where seen.insert(p).inserted { unique.append(p) }
+            coalesced.append(PasteStep(kind: "files", text: nil, path: nil, paths: unique))
+        }
+    }
+
+    for row in rows {
+        if row.kind == 0 {
+            appendText(row.clip)
+        } else if row.kind == 1 {
+            guard let path = mediaPath(row.token), fm.fileExists(atPath: path) else {
+                throw ClipError.message("图片已从 Alfred 历史移除。")
+            }
+            coalesced.append(PasteStep(kind: "image", text: nil, path: path, paths: nil))
+        } else if row.kind == 2 {
+            guard let path = mediaPath(row.token) else {
+                throw ClipError.message("文件已从 Alfred 历史移除。")
+            }
+            let group = readFilePaths(path)
+            if pathsOnly {
+                guard !group.isEmpty else {
+                    throw ClipError.message("无法读取文件路径，请重新选择。")
+                }
+                appendText(group.joined(separator: "\n"))
+            } else {
+                guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
+                    throw ClipError.message("有文件已移动或删除，请重新选择。")
+                }
+                appendFiles(group)
+            }
+        }
+    }
+
+    return coalesced
 }
 
 private func handlePaste(input: String, command: String) -> [String: Any] {
@@ -1205,71 +1394,45 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
         }
         let db = try ClipDB(readOnly: true)
         let rows = db.findEntries(keys: targetKeys)
-        guard rows.count == targetKeys.count, let first = rows.first else {
+        guard rows.count == targetKeys.count, !rows.isEmpty else {
             throw ClipError.message("条目已从 Alfred 历史移除，请重新选择。")
         }
-        let kind = first.kind
-        guard rows.allSatisfy({ $0.kind == kind }) else {
-            throw ClipError.message("跨类型条目仅支持批量删除，取消异类后可合并粘贴。")
+        if pathsOnly && !rows.contains(where: { $0.kind == 2 }) {
+            throw ClipError.message("仅包含文件条目时支持粘贴路径。")
+        }
+
+        let steps = try buildPasteSteps(from: rows, pathsOnly: pathsOnly)
+        guard !steps.isEmpty else {
+            throw ClipError.message("请先选择要粘贴的条目。")
         }
 
         let output: [String: Any]
-        if pathsOnly {
-            guard kind == 2 else {
-                throw ClipError.message("仅文件条目支持粘贴路径。")
+        if steps.count == 1, let only = steps.first {
+            switch only.kind {
+            case "text":
+                output = workflowOutput(arg: only.text ?? "", clipReady: "1")
+            case "image":
+                try writeMediaToPasteboard(kind: 1, paths: [only.path ?? ""])
+                output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
+            case "files":
+                try writeMediaToPasteboard(kind: 2, paths: only.paths ?? [])
+                output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
+            default:
+                throw ClipError.message("条目已不可用，请重新选择。")
             }
-            var seen: Set<String> = []
-            var finalPaths: [String] = []
-            for row in rows {
-                guard let path = mediaPath(row.token) else { continue }
-                for filePath in readFilePaths(path) where seen.insert(filePath).inserted {
-                    finalPaths.append(filePath)
-                }
-            }
-            guard !finalPaths.isEmpty else {
-                throw ClipError.message("无法读取文件路径，请重新选择。")
-            }
-            output = workflowOutput(arg: finalPaths.joined(separator: "\n"), clipReady: "1")
-        } else if kind == 0 {
-            let joined = rows.map(\.clip).joined(separator: "\n")
-            output = workflowOutput(arg: joined, clipReady: "1")
         } else {
-            var paths: [String] = []
-            for row in rows {
-                guard let path = mediaPath(row.token) else {
-                    throw ClipError.message("\(kindNames[kind] ?? "媒体")已从 Alfred 历史移除。")
-                }
-                if kind == 1 {
-                    guard fm.fileExists(atPath: path) else {
-                        throw ClipError.message("图片已从 Alfred 历史移除。")
-                    }
-                    paths.append(path)
-                } else {
-                    let group = readFilePaths(path)
-                    guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
-                        throw ClipError.message("有文件已移动或删除，请重新选择。")
-                    }
-                    paths.append(contentsOf: group)
-                }
-            }
-            var finalPaths: [String] = []
-            if kind == 2 {
-                var seen: Set<String> = []
-                for p in paths where seen.insert(p).inserted { finalPaths.append(p) }
-            } else {
-                finalPaths = paths
-            }
+            let allImages = steps.allSatisfy { $0.kind == "image" }
             let frontApp = NSWorkspace.shared.frontmostApplication
             let isFinder = (frontApp?.bundleIdentifier == "com.apple.finder")
-            if kind == 1 && finalPaths.count > 1 && !copyOnly && !isFinder {
+            if allImages && (copyOnly || isFinder) {
+                try writeMediaToPasteboard(kind: 1, paths: steps.compactMap(\.path))
+                output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
+            } else {
                 let targetPID: pid_t = (frontApp?.bundleIdentifier == "com.runningwithcrayons.Alfred")
                     ? 0
                     : (frontApp?.processIdentifier ?? 0)
-                launchPasteSequence(targetPID: targetPID, paths: finalPaths)
+                try launchPasteSequence(targetPID: targetPID, steps: steps)
                 output = workflowOutput(arg: "", clipReady: "media-seq")
-            } else {
-                try writeMediaToPasteboard(kind: kind, paths: finalPaths)
-                output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
             }
         }
 
@@ -1537,8 +1700,10 @@ private func handleList(query: String) -> [String: Any] {
         let picking = !state.selected.isEmpty
         let selectedKinds = Set(selectedRows.map(\.kind))
         let allSelectedAvailable = selectedRows.allSatisfy { !describeEntry($0).unavailable }
-        let canPasteSelected = picking && selectedKinds.count == 1 && allSelectedAvailable
-        let canPasteSelectedPaths = picking && selectedKinds == [2] && selectedRows.contains { !describeEntry($0).paths.isEmpty }
+        let hasSelectedFiles = selectedRows.contains { $0.kind == 2 && !describeEntry($0).paths.isEmpty }
+        let allNonFileSelectedAvailable = selectedRows.allSatisfy { $0.kind == 2 || !describeEntry($0).unavailable }
+        let canPasteSelected = picking && allSelectedAvailable
+        let canPasteSelectedPaths = picking && hasSelectedFiles && allNonFileSelectedAvailable
 
         // 5. Query and render clipboard items
         let rows = db.queryEntries(categoryKind: categoryKind, term: normalizedTerm, limit: normalizedTerm.isEmpty ? 75 : nil)
@@ -1566,8 +1731,6 @@ private func handleList(query: String) -> [String: Any] {
                     hint = order > 0
                         ? "\(prefix) · \(pasteHint) · ⌘⌫ 删除"
                         : "\(prefix) · 空格勾选 · \(pasteHint) · ⌘⌫ 删除"
-                } else if selectedKinds.count > 1 {
-                    hint = "\(prefix)（跨类型）· ⌘⌫ 批量删除"
                 } else if canPasteSelectedPaths {
                     hint = "\(prefix)（含失效文件）· ⇧↵ 贴路径 · ⌘⌫ 删除"
                 } else {
@@ -1603,9 +1766,12 @@ private func handleList(query: String) -> [String: Any] {
                 ]
             }
             if canPasteSelectedPaths {
+                let shiftSub = selectedKinds == [2]
+                    ? "按勾选顺序粘贴已选 \(state.selected.count) 项的文件路径文本"
+                    : "按勾选顺序粘贴已选 \(state.selected.count) 项（文件以路径文本粘贴）"
                 mods["shift"] = [
                     "valid": true,
-                    "subtitle": "按勾选顺序粘贴已选 \(state.selected.count) 项的文件路径文本",
+                    "subtitle": shiftSub,
                     "variables": ["clipCommand": "paste_paths"]
                 ]
             } else if !picking && row.kind == 2 {
@@ -1733,8 +1899,9 @@ case "paste":
     writeJSON(handlePaste(input: input, command: command))
 case "paste-seq":
     let targetPID = pid_t(Int32(input) ?? 0)
-    let paths = Array(args.dropFirst(3))
-    handlePasteSequence(targetPID: targetPID, paths: paths)
+    if args.count > 3 {
+        handlePasteSequence(targetPID: targetPID, planPath: args[3])
+    }
 default:
     break
 }

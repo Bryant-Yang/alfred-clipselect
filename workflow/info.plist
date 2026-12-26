@@ -587,9 +587,9 @@
 	</array>
 	<key>readme</key>
 	<string>Open via Keyword (default: clip) or bind a Hotkey (e.g. ⌃⌥V):
-• ↵: Paste current item, or paste all selected same-type items in place
-• ⇧↵: Paste full file paths as plain text (single or multi-selected files)
-• Space / ⌘↵: Toggle selection (supports cross-type selection for batch delete)
+• ↵: Paste current item, or paste all selected items in order (supports mixed text + images + files)
+• ⇧↵: Paste files as plain-text paths (works for single/multi files and mixed selections containing files)
+• Space / ⌘↵: Toggle selection (zero layout shift)
 • ⌘⌫ / ⌃↵ / fn+⌫: Delete current item or batch-delete selected items
 • ⌘Z: Undo delete or clean-all within the current session (auto-purged on close)
 • Type : for command palette (:文字 / :图片 / :文件 / :清空 / :撤销; also accepts :text / :image / :file / clean all)
@@ -767,7 +767,7 @@
 		</dict>
 	</array>
 	<key>version</key>
-	<string>2.0.0</string>
+	<string>2.1.0</string>
 	<key>webaddress</key>
 	<string>https://github.com/Bryant-Yang/alfred-clipselect</string>
 </dict>
