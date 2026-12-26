@@ -1066,11 +1066,10 @@ private func cleanupSessionFiles(_ session: String) {
     if let dir = try? sessionUndoDir(session) { removeDirectoryIfExists(dir) }
 }
 
-private struct PasteStep: Codable {
-    let kind: String // "text" | "image" | "files"
-    let text: String?
-    let path: String?
-    let paths: [String]?
+private enum PasteStep: Codable {
+    case text(String)
+    case image(String)
+    case files([String])
 }
 
 private enum PreparedStep {
@@ -1186,26 +1185,21 @@ private func handlePasteSequence(targetPID: pid_t, planPath: String) {
     // Pre-encode all steps before pasting so there are zero I/O stalls between Cmd+V presses.
     var prepared: [PreparedStep] = []
     for step in rawSteps {
-        switch step.kind {
-        case "text":
-            if let text = step.text {
-                prepared.append(.text(text))
-            }
-        case "image":
-            guard let path = step.path,
-                  let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+        switch step {
+        case .text(let text):
+            prepared.append(.text(text))
+        case .image(let path):
+            guard let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
                   let bitmap = NSBitmapImageRep(data: tiff),
                   let png = bitmap.representation(using: .png, properties: [:]) else {
                 return
             }
             prepared.append(.image(png: png, tiff: tiff))
-        case "files":
-            guard let paths = step.paths, !paths.isEmpty else { return }
+        case .files(let paths):
+            guard !paths.isEmpty else { return }
             let urls = paths.filter { $0.hasPrefix("/") && fm.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
             guard urls.count == paths.count else { return }
             prepared.append(.files(urls))
-        default:
-            break
         }
     }
     guard !prepared.isEmpty else { return }
@@ -1301,7 +1295,9 @@ private func launchPasteSequence(targetPID: pid_t, steps: [PasteStep]) throws {
     let dir = try pastePlanDir()
     let planPath = dir + "/plan-" + UUID().uuidString + ".json"
     let data = try JSONEncoder().encode(steps)
-    fm.createFile(atPath: planPath, contents: data, attributes: [.posixPermissions: 0o600])
+    guard fm.createFile(atPath: planPath, contents: data, attributes: [.posixPermissions: 0o600]) else {
+        throw ClipError.message("无法写入粘贴任务。")
+    }
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: selfPath)
@@ -1309,31 +1305,37 @@ private func launchPasteSequence(targetPID: pid_t, steps: [PasteStep]) throws {
     proc.standardInput = FileHandle.nullDevice
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
-    try proc.run()
+    do {
+        try proc.run()
+    } catch {
+        try? fm.removeItem(atPath: planPath)
+        throw error
+    }
 }
 
 private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [PasteStep] {
     var coalesced: [PasteStep] = []
+    var seenPathText: Set<String> = []
 
     func appendText(_ value: String) {
-        if let last = coalesced.last, last.kind == "text", let prev = last.text {
-            coalesced[coalesced.count - 1] = PasteStep(kind: "text", text: prev + "\n" + value, path: nil, paths: nil)
+        if case .text(let prev)? = coalesced.last {
+            coalesced[coalesced.count - 1] = .text(prev + "\n" + value)
         } else {
-            coalesced.append(PasteStep(kind: "text", text: value, path: nil, paths: nil))
+            coalesced.append(.text(value))
         }
     }
 
     func appendFiles(_ group: [String]) {
-        if let last = coalesced.last, last.kind == "files", let prev = last.paths {
+        if case .files(let prev)? = coalesced.last {
             var seen = Set(prev)
             var merged = prev
             for p in group where seen.insert(p).inserted { merged.append(p) }
-            coalesced[coalesced.count - 1] = PasteStep(kind: "files", text: nil, path: nil, paths: merged)
+            coalesced[coalesced.count - 1] = .files(merged)
         } else {
             var seen: Set<String> = []
             var unique: [String] = []
             for p in group where seen.insert(p).inserted { unique.append(p) }
-            coalesced.append(PasteStep(kind: "files", text: nil, path: nil, paths: unique))
+            coalesced.append(.files(unique))
         }
     }
 
@@ -1344,7 +1346,7 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
             guard let path = mediaPath(row.token), fm.fileExists(atPath: path) else {
                 throw ClipError.message("图片已从 Alfred 历史移除。")
             }
-            coalesced.append(PasteStep(kind: "image", text: nil, path: path, paths: nil))
+            coalesced.append(.image(path))
         } else if row.kind == 2 {
             guard let path = mediaPath(row.token) else {
                 throw ClipError.message("文件已从 Alfred 历史移除。")
@@ -1354,7 +1356,10 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
                 guard !group.isEmpty else {
                     throw ClipError.message("无法读取文件路径，请重新选择。")
                 }
-                appendText(group.joined(separator: "\n"))
+                let unique = group.filter { seenPathText.insert($0).inserted }
+                if !unique.isEmpty {
+                    appendText(unique.joined(separator: "\n"))
+                }
             } else {
                 guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
                     throw ClipError.message("有文件已移动或删除，请重新选择。")
@@ -1408,24 +1413,26 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
 
         let output: [String: Any]
         if steps.count == 1, let only = steps.first {
-            switch only.kind {
-            case "text":
-                output = workflowOutput(arg: only.text ?? "", clipReady: "1")
-            case "image":
-                try writeMediaToPasteboard(kind: 1, paths: [only.path ?? ""])
+            switch only {
+            case .text(let text):
+                output = workflowOutput(arg: text, clipReady: "1")
+            case .image(let path):
+                try writeMediaToPasteboard(kind: 1, paths: [path])
                 output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
-            case "files":
-                try writeMediaToPasteboard(kind: 2, paths: only.paths ?? [])
+            case .files(let paths):
+                try writeMediaToPasteboard(kind: 2, paths: paths)
                 output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
-            default:
-                throw ClipError.message("条目已不可用，请重新选择。")
             }
         } else {
-            let allImages = steps.allSatisfy { $0.kind == "image" }
+            let imagePaths: [String] = steps.compactMap {
+                if case .image(let path) = $0 { return path }
+                return nil
+            }
+            let allImages = (imagePaths.count == steps.count)
             let frontApp = NSWorkspace.shared.frontmostApplication
             let isFinder = (frontApp?.bundleIdentifier == "com.apple.finder")
             if allImages && (copyOnly || isFinder) {
-                try writeMediaToPasteboard(kind: 1, paths: steps.compactMap(\.path))
+                try writeMediaToPasteboard(kind: 1, paths: imagePaths)
                 output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
             } else {
                 let targetPID: pid_t = (frontApp?.bundleIdentifier == "com.runningwithcrayons.Alfred")
@@ -1699,11 +1706,13 @@ private func handleList(query: String) -> [String: Any] {
         }
         let picking = !state.selected.isEmpty
         let selectedKinds = Set(selectedRows.map(\.kind))
-        let allSelectedAvailable = selectedRows.allSatisfy { !describeEntry($0).unavailable }
-        let hasSelectedFiles = selectedRows.contains { $0.kind == 2 && !describeEntry($0).paths.isEmpty }
-        let allNonFileSelectedAvailable = selectedRows.allSatisfy { $0.kind == 2 || !describeEntry($0).unavailable }
+        let selectedViews = selectedRows.map { (row: $0, view: describeEntry($0)) }
+        let allSelectedAvailable = selectedViews.allSatisfy { !$0.view.unavailable }
+        let selectedFileViews = selectedViews.filter { $0.row.kind == 2 }
+        let allSelectedFilesHavePaths = !selectedFileViews.isEmpty && selectedFileViews.allSatisfy { !$0.view.paths.isEmpty }
+        let allNonFileSelectedAvailable = selectedViews.allSatisfy { $0.row.kind == 2 || !$0.view.unavailable }
         let canPasteSelected = picking && allSelectedAvailable
-        let canPasteSelectedPaths = picking && hasSelectedFiles && allNonFileSelectedAvailable
+        let canPasteSelectedPaths = picking && allSelectedFilesHavePaths && allNonFileSelectedAvailable
 
         // 5. Query and render clipboard items
         let rows = db.queryEntries(categoryKind: categoryKind, term: normalizedTerm, limit: normalizedTerm.isEmpty ? 75 : nil)
