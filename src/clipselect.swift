@@ -169,7 +169,7 @@ private func consumeFreshIntent(expectedSession: String) -> String? {
 }
 
 private func iconCacheDir() throws -> String {
-    let dir = try cacheDir() + "/icons-v2"
+    let dir = try cacheDir() + "/icons-v3"
     if !fm.fileExists(atPath: dir) {
         try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
@@ -613,11 +613,26 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     let firstName = names.first ?? "文件"
     let missing = paths.count - available.count
     let title = paths.count > 1 ? compactText(firstName, limit: 64) + " 等 \(paths.count) 项" : compactText(firstName)
+    let detail: String
+    if paths.count > 1 {
+        detail = "\(paths.count) 项"
+    } else if let firstPath = available.first {
+        let resolvedURL = URL(fileURLWithPath: firstPath).resolvingSymlinksInPath()
+        let rv = try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        if rv?.isDirectory == true && rv?.isPackage != true {
+            detail = "文件夹"
+        } else {
+            let ext = URL(fileURLWithPath: firstPath).pathExtension.uppercased()
+            detail = (!ext.isEmpty && ext.count <= 10) ? ext : ""
+        }
+    } else {
+        detail = ""
+    }
     return EntryView(
         title: title,
         label: "文件",
         iconKind: "file",
-        detail: "",
+        detail: detail,
         names: names,
         paths: paths,
         iconPath: available.first,
@@ -639,7 +654,7 @@ private func srgbColor(_ hex: UInt32) -> NSColor {
     )
 }
 
-private func symbolImage(for spec: IconSpec) -> NSImage? {
+private func symbolImage(for spec: IconSpec) -> (image: NSImage, isPreview: Bool)? {
     if spec.kind == "image", let path = spec.path,
        let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -647,16 +662,16 @@ private func symbolImage(for spec: IconSpec) -> NSImage? {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 128
        ] as CFDictionary) {
-        return NSImage(cgImage: image, size: .zero)
+        return (NSImage(cgImage: image, size: .zero), true)
     }
     if spec.kind == "file", let path = spec.path {
-        return NSWorkspace.shared.icon(forFile: path)
+        return (NSWorkspace.shared.icon(forFile: path), true)
     }
     let symbolMap = [
         "text": "text.alignleft",
         "link": "link",
-        "image": "photo",
-        "file": "doc",
+        "image": "photo.fill",
+        "file": "doc.fill",
         "select": "checklist",
         "paste": "doc.on.clipboard",
         "empty": "magnifyingglass",
@@ -670,17 +685,57 @@ private func symbolImage(for spec: IconSpec) -> NSImage? {
         return nil
     }
     let tint: NSColor
-    if spec.kind == "delete" || spec.kind == "clear" {
+    switch spec.kind {
+    case "text":
+        tint = srgbColor(0x2563EB)
+    case "link":
+        tint = srgbColor(0x0D9488)
+    case "image":
+        tint = srgbColor(0x7C3AED)
+    case "file":
+        tint = srgbColor(0xD97706)
+    case "delete", "clear":
         tint = srgbColor(0xC94A4A)
-    } else if spec.kind == "undo" {
+    case "undo":
         tint = srgbColor(0x2F6FB6)
-    } else if spec.kind == "paste" || spec.kind == "select" || spec.kind == "link" {
-        tint = srgbColor(0x337A78)
-    } else {
+    case "paste", "select":
+        tint = srgbColor(0x287F78)
+    default:
         tint = srgbColor(0x5C6C7C)
     }
-    return symbol.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 56, weight: .medium))?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tint]))
+    guard let configured = symbol.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 54, weight: .semibold))?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tint])) else {
+        return nil
+    }
+    return (configured, false)
+}
+
+private func drawCornerTypeBadge(symbolName: String, fillHex: UInt32, disabled: Bool) {
+    let badgeRect = NSRect(x: 3, y: 87, width: 38, height: 38)
+    let badge = NSBezierPath(ovalIn: badgeRect)
+    srgbColor(fillHex).withAlphaComponent(disabled ? 0.5 : 1.0).setFill()
+    badge.fill()
+    NSColor.white.setStroke()
+    badge.lineWidth = 3
+    badge.stroke()
+
+    guard let raw = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil),
+          let glyph = raw.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold))?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.white])),
+          glyph.size.width > 0, glyph.size.height > 0 else {
+        return
+    }
+    let maxSide: CGFloat = 20
+    let scale = min(maxSide / glyph.size.width, maxSide / glyph.size.height)
+    let w = glyph.size.width * scale
+    let h = glyph.size.height * scale
+    let target = NSRect(
+        x: badgeRect.midX - w / 2,
+        y: badgeRect.midY - h / 2,
+        width: w,
+        height: h
+    )
+    glyph.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1.0)
 }
 
 private func drawIcon(_ spec: IconSpec, to output: URL) throws {
@@ -695,29 +750,57 @@ private func drawIcon(_ spec: IconSpec, to output: URL) throws {
     NSGraphicsContext.current = context
     let bounds = NSRect(origin: .zero, size: size).insetBy(dx: 5, dy: 5)
     let tile = NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24)
+    let resolved = symbolImage(for: spec)
+    let hasPreview = (resolved?.isPreview == true)
+
     let tileBg: UInt32
     let strokeHex: UInt32
-    if spec.kind == "delete" || spec.kind == "clear" {
+    let strokeWidth: CGFloat
+    switch spec.kind {
+    case "text":
+        tileBg = 0xE7F0FF
+        strokeHex = 0x9BBDF9
+        strokeWidth = 2
+    case "link":
+        tileBg = 0xE2F7F4
+        strokeHex = 0x6FD6C8
+        strokeWidth = 2
+    case "image":
+        tileBg = hasPreview ? 0xF3F4F7 : 0xF3ECFF
+        strokeHex = hasPreview ? 0xB898F6 : 0xC4B0F8
+        strokeWidth = 2
+    case "file":
+        tileBg = hasPreview ? 0xF7F4EE : 0xFEF4DD
+        strokeHex = hasPreview ? 0xEAB96C : 0xF0C268
+        strokeWidth = 2
+    case "delete", "clear":
         tileBg = 0xF7EAEA
         strokeHex = 0xE7CACA
-    } else if spec.kind == "undo" {
+        strokeWidth = 1.5
+    case "undo":
         tileBg = 0xEAF1FA
         strokeHex = 0xCADBF0
-    } else if spec.kind == "image" {
-        tileBg = 0xF0F2F5
-        strokeHex = 0xD5DDE5
-    } else {
+        strokeWidth = 1.5
+    default:
         tileBg = 0xE7ECF1
         strokeHex = 0xD5DDE5
+        strokeWidth = 1.5
     }
     srgbColor(tileBg).setFill()
     tile.fill()
-    srgbColor(strokeHex).withAlphaComponent(0.8).setStroke()
-    tile.lineWidth = 1
+    srgbColor(strokeHex).withAlphaComponent(0.9).setStroke()
+    tile.lineWidth = strokeWidth
     tile.stroke()
 
-    if let image = symbolImage(for: spec), image.size.width > 0, image.size.height > 0 {
-        let inset: CGFloat = spec.kind == "image" ? 12 : 30
+    if let image = resolved?.image, image.size.width > 0, image.size.height > 0 {
+        let inset: CGFloat
+        if hasPreview && spec.kind == "image" {
+            inset = 10
+        } else if hasPreview && spec.kind == "file" {
+            inset = 18
+        } else {
+            inset = 30
+        }
         let frame = bounds.insetBy(dx: inset, dy: inset)
         let scale = min(frame.width / image.size.width, frame.height / image.size.height)
         let targetSize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
@@ -730,11 +813,24 @@ private func drawIcon(_ spec: IconSpec, to output: URL) throws {
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(
             roundedRect: frame,
-            xRadius: spec.kind == "image" ? 10 : 0,
-            yRadius: spec.kind == "image" ? 10 : 0
+            xRadius: (hasPreview && spec.kind == "image") ? 10 : 0,
+            yRadius: (hasPreview && spec.kind == "image") ? 10 : 0
         ).addClip()
         image.draw(in: target, from: .zero, operation: .sourceOver, fraction: spec.disabled ? 0.45 : 1.0)
         NSGraphicsContext.restoreGraphicsState()
+
+        if hasPreview && spec.kind == "image" {
+            let photoBorder = NSBezierPath(roundedRect: target.insetBy(dx: 0.5, dy: 0.5), xRadius: 5, yRadius: 5)
+            NSColor.black.withAlphaComponent(0.10).setStroke()
+            photoBorder.lineWidth = 1
+            photoBorder.stroke()
+        }
+    }
+
+    if hasPreview && spec.kind == "image" {
+        drawCornerTypeBadge(symbolName: "photo.fill", fillHex: 0x7C3AED, disabled: spec.disabled)
+    } else if hasPreview && spec.kind == "file" {
+        drawCornerTypeBadge(symbolName: "doc.fill", fillHex: 0xD97706, disabled: spec.disabled)
     }
 
     if spec.picking {
@@ -804,6 +900,9 @@ private func handleStart() throws -> [String: Any] {
     let session = UUID().uuidString
     if let root = try? undoRootDir() {
         removeDirectoryIfExists(root)
+    }
+    if let cache = try? cacheDir() {
+        removeDirectoryIfExists(cache + "/icons-v2")
     }
     pruneExpiredPasteStaging()
     pruneExpiredPastePlans()
@@ -1707,6 +1806,22 @@ private func handleList(query: String) -> [String: Any] {
         let picking = !state.selected.isEmpty
         let selectedKinds = Set(selectedRows.map(\.kind))
         let selectedViews = selectedRows.map { (row: $0, view: describeEntry($0)) }
+        let selectedSummary: String = {
+            var texts = 0, images = 0, files = 0
+            for row in selectedRows {
+                switch row.kind {
+                case 0: texts += 1
+                case 1: images += 1
+                case 2: files += 1
+                default: break
+                }
+            }
+            var parts: [String] = []
+            if images > 0 { parts.append("\(images)图") }
+            if texts > 0 { parts.append("\(texts)文") }
+            if files > 0 { parts.append("\(files)文件") }
+            return parts.joined(separator: " ")
+        }()
         let allSelectedAvailable = selectedViews.allSatisfy { !$0.view.unavailable }
         let selectedFileViews = selectedViews.filter { $0.row.kind == 2 }
         let allSelectedFilesHavePaths = !selectedFileViews.isEmpty && selectedFileViews.allSatisfy { !$0.view.paths.isEmpty }
@@ -1727,14 +1842,16 @@ private func handleList(query: String) -> [String: Any] {
             }
 
             let order = (state.selected.firstIndex(of: row.key).map { $0 + 1 }) ?? 0
-            let metadata = [view.label, view.detail, row.source, relativeTime(row.stamp)].filter { !$0.isEmpty }.joined(separator: " · ")
+            let metaTail = [view.detail, row.source, relativeTime(row.stamp)].filter { !$0.isEmpty }.joined(separator: " · ")
+            let metadata = metaTail.isEmpty ? "[\(view.label)]" : "[\(view.label)] \(metaTail)"
 
             let hint: String
             if view.unavailable {
                 hint = view.missing > 0 ? "\(view.missing) 项已移动或删除" : "原内容已不可用"
             } else if picking {
                 let totalSel = state.selected.count
-                let prefix = order > 0 ? "已选 \(order)/\(totalSel)" : "已选 \(totalSel) 项"
+                let breakdownTag = selectedSummary.isEmpty ? "" : "（\(selectedSummary)）"
+                let prefix = order > 0 ? "已选 \(order)/\(totalSel)\(breakdownTag)" : "已选 \(totalSel) 项\(breakdownTag)"
                 if canPasteSelected {
                     let pasteHint = canPasteSelectedPaths ? "↵ 粘贴 · ⇧↵ 贴路径" : "↵ 粘贴"
                     hint = order > 0
