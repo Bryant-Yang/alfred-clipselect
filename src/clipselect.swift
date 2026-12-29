@@ -8,6 +8,8 @@ import SQLite3
 private let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 private let kindNames: [Int: String] = [0: "文字", 1: "图片", 2: "文件"]
+private let rasterImageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "heic", "heif", "tif", "tiff", "bmp"]
+private let previewImageExtensions: Set<String> = rasterImageExtensions.union(["gif"])
 
 private let imageDimsRegex = try! NSRegularExpression(pattern: "(\\d+)\\s*x\\s*(\\d+)", options: .caseInsensitive)
 private let imageSizeRegex = try! NSRegularExpression(pattern: "\\(([^)]+)\\)")
@@ -332,7 +334,11 @@ private final class ClipDB {
     func queryEntries(categoryKind: Int?, term: String, limit: Int?) -> [ClipRow] {
         var clauses = ["dataType IN (0,1,2)", "length(item) > 0"]
         if let kind = categoryKind {
-            clauses.append("dataType = \(kind)")
+            if kind == 1 {
+                clauses.append("dataType IN (1,2)")
+            } else {
+                clauses.append("dataType = \(kind)")
+            }
         }
         if !term.isEmpty {
             clauses.append("(dataType != 0 OR instr(lower(CAST(item AS TEXT)), ?) > 0)")
@@ -555,6 +561,66 @@ private let decimalFormatter: NumberFormatter = {
     return f
 }()
 
+private func isImageFilePath(_ path: String, includeAnimated: Bool = true) -> Bool {
+    let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+    let allowed = includeAnimated ? previewImageExtensions : rasterImageExtensions
+    guard allowed.contains(ext) else { return false }
+    let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let rv = try? resolved.resourceValues(forKeys: [.isDirectoryKey])
+    return rv?.isDirectory != true
+}
+
+private func loadImagePasteData(at path: String) -> (png: Data, tiff: Data)? {
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+          !raw.isEmpty else {
+        return nil
+    }
+    let isPNG = raw.count >= 8 && raw.prefix(8).elementsEqual([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    let isTIFF = raw.count >= 4 && (
+        raw.prefix(4).elementsEqual([0x49, 0x49, 0x2A, 0x00]) ||
+        raw.prefix(4).elementsEqual([0x4D, 0x4D, 0x00, 0x2A])
+    )
+
+    func decodeBitmap(applyOrientation: Bool) -> NSBitmapImageRep? {
+        if applyOrientation,
+           let src = CGImageSourceCreateWithData(raw as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let orient = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue,
+           orient > 1,
+           let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           max(w, h) > 0,
+           let rotated = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: max(w, h)
+           ] as CFDictionary) {
+            return NSBitmapImageRep(cgImage: rotated)
+        }
+        if let rep = NSBitmapImageRep(data: raw) { return rep }
+        guard let src = CGImageSourceCreateWithData(raw as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return NSBitmapImageRep(cgImage: cg)
+    }
+
+    guard let bitmap = decodeBitmap(applyOrientation: !isPNG && !isTIFF) else { return nil }
+    if isPNG {
+        guard let tiff = bitmap.tiffRepresentation else { return nil }
+        return (png: raw, tiff: tiff)
+    }
+    if isTIFF {
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        return (png: png, tiff: raw)
+    }
+    guard let png = bitmap.representation(using: .png, properties: [:]),
+          let tiff = bitmap.tiffRepresentation else {
+        return nil
+    }
+    return (png: png, tiff: tiff)
+}
+
 private func describeEntry(_ row: ClipRow) -> EntryView {
     if row.kind == 0 {
         let trimmed = row.clip.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -613,6 +679,14 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     let firstName = names.first ?? "文件"
     let missing = paths.count - available.count
     let title = paths.count > 1 ? compactText(firstName, limit: 64) + " 等 \(paths.count) 项" : compactText(firstName)
+    let singleImageFile: Bool = {
+        guard paths.count == 1, let firstPath = paths.first else { return false }
+        if available.first != nil {
+            return isImageFilePath(firstPath, includeAnimated: true)
+        }
+        let ext = URL(fileURLWithPath: firstPath).pathExtension.lowercased()
+        return previewImageExtensions.contains(ext)
+    }()
     let detail: String
     if paths.count > 1 {
         detail = "\(paths.count) 项"
@@ -630,13 +704,13 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     }
     return EntryView(
         title: title,
-        label: "文件",
-        iconKind: "file",
+        label: singleImageFile ? "图片" : "文件",
+        iconKind: singleImageFile ? "image" : "file",
         detail: detail,
         names: names,
         paths: paths,
         iconPath: available.first,
-        iconIsFileIcon: !available.isEmpty,
+        iconIsFileIcon: !singleImageFile && !available.isEmpty,
         quicklookURL: available.first,
         unavailable: paths.isEmpty || missing > 0,
         missing: missing
@@ -1110,14 +1184,12 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
         }
     } else if paths.count == 1 {
         let path = paths[0]
-        let tiff = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-        guard let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else {
+        guard let encoded = loadImagePasteData(at: path) else {
             throw ClipError.message("无法读取图片内容，请重新选择。")
         }
         let item = NSPasteboardItem()
-        item.setData(png, forType: .png)
-        item.setData(tiff, forType: .tiff)
+        item.setData(encoded.png, forType: .png)
+        item.setData(encoded.tiff, forType: .tiff)
         items = [item]
     } else {
         pruneExpiredPasteStaging()
@@ -1125,13 +1197,11 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
         try fm.createDirectory(atPath: batchDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let stamp = Int(Date().timeIntervalSince1970)
         items = try paths.enumerated().map { index, path in
-            let tiff = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-            guard let bitmap = NSBitmapImageRep(data: tiff),
-                  let png = bitmap.representation(using: .png, properties: [:]) else {
+            guard let encoded = loadImagePasteData(at: path) else {
                 throw ClipError.message("无法读取图片内容，请重新选择。")
             }
             let fileURL = URL(fileURLWithPath: "\(batchDir)/Clipboard-\(stamp)-\(index + 1).png")
-            try png.write(to: fileURL, options: .atomic)
+            try encoded.png.write(to: fileURL, options: .atomic)
             let item = NSPasteboardItem()
             item.setString(fileURL.absoluteString, forType: .fileURL)
             return item
@@ -1288,12 +1358,10 @@ private func handlePasteSequence(targetPID: pid_t, planPath: String) {
         case .text(let text):
             prepared.append(.text(text))
         case .image(let path):
-            guard let tiff = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-                  let bitmap = NSBitmapImageRep(data: tiff),
-                  let png = bitmap.representation(using: .png, properties: [:]) else {
+            guard let encoded = loadImagePasteData(at: path) else {
                 return
             }
-            prepared.append(.image(png: png, tiff: tiff))
+            prepared.append(.image(png: encoded.png, tiff: encoded.tiff))
         case .files(let paths):
             guard !paths.isEmpty else { return }
             let urls = paths.filter { $0.hasPrefix("/") && fm.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
@@ -1412,11 +1480,13 @@ private func launchPasteSequence(targetPID: pid_t, steps: [PasteStep]) throws {
     }
 }
 
-private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [PasteStep] {
+private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool, expandImageFiles: Bool) throws -> [PasteStep] {
     var coalesced: [PasteStep] = []
     var seenPathText: Set<String> = []
+    var sealLastFiles = false
 
     func appendText(_ value: String) {
+        sealLastFiles = false
         if case .text(let prev)? = coalesced.last {
             coalesced[coalesced.count - 1] = .text(prev + "\n" + value)
         } else {
@@ -1425,7 +1495,7 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
     }
 
     func appendFiles(_ group: [String]) {
-        if case .files(let prev)? = coalesced.last {
+        if !sealLastFiles, case .files(let prev)? = coalesced.last {
             var seen = Set(prev)
             var merged = prev
             for p in group where seen.insert(p).inserted { merged.append(p) }
@@ -1436,6 +1506,7 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
             for p in group where seen.insert(p).inserted { unique.append(p) }
             coalesced.append(.files(unique))
         }
+        sealLastFiles = false
     }
 
     for row in rows {
@@ -1445,6 +1516,7 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
             guard let path = mediaPath(row.token), fm.fileExists(atPath: path) else {
                 throw ClipError.message("图片已从 Alfred 历史移除。")
             }
+            sealLastFiles = false
             coalesced.append(.image(path))
         } else if row.kind == 2 {
             guard let path = mediaPath(row.token) else {
@@ -1463,7 +1535,23 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool) throws -> [P
                 guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
                     throw ClipError.message("有文件已移动或删除，请重新选择。")
                 }
-                appendFiles(group)
+                if expandImageFiles && (rows.count > 1 || group.count > 1) {
+                    var seenInRow: Set<String> = []
+                    for filePath in group where seenInRow.insert(filePath).inserted {
+                        if isImageFilePath(filePath, includeAnimated: false) {
+                            sealLastFiles = false
+                            coalesced.append(.image(filePath))
+                        } else if isImageFilePath(filePath, includeAnimated: true) {
+                            // Keep animated GIFs as individual file steps so each pastes sequentially without flattening.
+                            coalesced.append(.files([filePath]))
+                            sealLastFiles = true
+                        } else {
+                            appendFiles([filePath])
+                        }
+                    }
+                } else {
+                    appendFiles(group)
+                }
             }
         }
     }
@@ -1505,7 +1593,10 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
             throw ClipError.message("仅包含文件条目时支持粘贴路径。")
         }
 
-        let steps = try buildPasteSteps(from: rows, pathsOnly: pathsOnly)
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let isFinder = (frontApp?.bundleIdentifier == "com.apple.finder")
+        let expandImageFiles = !pathsOnly && !copyOnly && !isFinder
+        let steps = try buildPasteSteps(from: rows, pathsOnly: pathsOnly, expandImageFiles: expandImageFiles)
         guard !steps.isEmpty else {
             throw ClipError.message("请先选择要粘贴的条目。")
         }
@@ -1528,8 +1619,6 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
                 return nil
             }
             let allImages = (imagePaths.count == steps.count)
-            let frontApp = NSWorkspace.shared.frontmostApplication
-            let isFinder = (frontApp?.bundleIdentifier == "com.apple.finder")
             if allImages && (copyOnly || isFinder) {
                 try writeMediaToPasteboard(kind: 1, paths: imagePaths)
                 output = workflowOutput(arg: "", clipReady: copyOnly ? "copied" : "media")
@@ -1808,12 +1897,13 @@ private func handleList(query: String) -> [String: Any] {
         let selectedViews = selectedRows.map { (row: $0, view: describeEntry($0)) }
         let selectedSummary: String = {
             var texts = 0, images = 0, files = 0
-            for row in selectedRows {
-                switch row.kind {
-                case 0: texts += 1
-                case 1: images += 1
-                case 2: files += 1
-                default: break
+            for item in selectedViews {
+                if item.view.iconKind == "image" {
+                    images += 1
+                } else if item.row.kind == 0 {
+                    texts += 1
+                } else {
+                    files += 1
                 }
             }
             var parts: [String] = []
@@ -1830,13 +1920,14 @@ private func handleList(query: String) -> [String: Any] {
         let canPasteSelectedPaths = picking && allSelectedFilesHavePaths && allNonFileSelectedAvailable
 
         // 5. Query and render clipboard items
-        let rows = db.queryEntries(categoryKind: categoryKind, term: normalizedTerm, limit: normalizedTerm.isEmpty ? 75 : nil)
+        let rows = db.queryEntries(categoryKind: categoryKind, term: normalizedTerm, limit: (normalizedTerm.isEmpty && categoryKind != 1) ? 75 : nil)
         var items: [[String: Any]] = []
 
         for row in rows {
             let view = describeEntry(row)
+            if categoryKind == 1 && view.iconKind != "image" { continue }
             if row.kind != 0 && !normalizedTerm.isEmpty {
-                let haystacks = [kindNames[row.kind] ?? "", view.title] + view.names
+                let haystacks = [kindNames[row.kind] ?? "", view.label, view.title] + view.names
                 let matched = haystacks.contains { $0.precomposedStringWithCanonicalMapping.lowercased().contains(normalizedTerm) }
                 if !matched { continue }
             }
@@ -1887,7 +1978,7 @@ private func handleList(query: String) -> [String: Any] {
             if row.kind != 0 && !picking {
                 mods["alt"] = [
                     "valid": !view.unavailable,
-                    "subtitle": view.unavailable ? hint : "复制原\(kindNames[row.kind] ?? "媒体") · 稍后按 ⌘V 粘贴",
+                    "subtitle": view.unavailable ? hint : "复制原\(view.label) · 稍后按 ⌘V 粘贴",
                     "variables": ["clipCommand": "copy"]
                 ]
             }
