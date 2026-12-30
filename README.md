@@ -1,63 +1,50 @@
 # ClipSelect for Alfred
 
-Native Swift workflow that upgrades Alfred Clipboard History with zero-shift multi-select, batch paste, file path pasting, deletion with session undo, and a `:` command palette.
+Zero-shift multi-select, cross-type batch paste, deletion with `⌘Z` undo, and a `:` command palette for Alfred Clipboard History.
 
-## Features
+[English](README.md) · [简体中文](README.zh-CN.md) · [Releases](https://github.com/Bryant-Yang/alfred-clipselect/releases)
 
-- **Zero-shift multi-select**: Press `Space` (or `⌘↵`) to check/uncheck items with numbered badges; row positions never jump.
-- **In-place batch paste (including cross-type)**: Press `↵` from any row to paste all selected items in exact order:
-  - **Text**: Adjacent text items are joined with newlines into a single paste.
-  - **Images**: Adaptive sequential native paste (`NSPasteboardItemDataProvider`) so multi-image paste works reliably in chat/Electron/web apps, or multi-file PNG paste in Finder.
-  - **Files**: Native file paste (`↵`) or newline-separated full file paths (`⇧↵`).
-  - **Mixed (e.g. Image + Text, File + Text)**: Automatically sequenced via `paste-seq` in selection order (`⇧↵` converts any files in the mix into plain-text paths).
-- **Delete & Clean All with `⌘Z` Undo**:
-  - Single delete or cross-type batch delete (`⌘⌫` / `⌃↵` / `fn+⌫`) with media reference counting.
-  - Two-step Clean All confirmation (`:清空` / `clean all`).
-  - Multi-level lossless `⌘Z` undo within the active session; temporary undo storage and cached thumbnails are purged automatically when closing Alfred or running Clean All.
-- **Command Palette (`:`)**: Type `:` (or `：`) to filter by `:文字` / `:图片` / `:文件` (`:text` / `:image` / `:file`), undo, or clear all.
-- **Fast & IME-friendly**: Single native Swift binary using `libsqlite3` (~11 ms warm refresh); `Space` never interferes with search typing or CJK IME composition.
+![ClipSelect Preview](assets/preview.png)
+
+## Highlights
+
+- **Zero-shift multi-select** — Press `Space` (or `⌘↵`) to mark items with numbered badges; rows never jump.
+- **Cross-type batch paste** — Press `↵` to paste text, images (including image files from chat apps or Finder), and files in exact selection order; press `⇧↵` to paste files as plain-text paths.
+- **Distinct type cues** — Real image thumbnails and native file icons stay intact with color-coded corner badges, `[Image]` / `[File]` / `[Text]` / `[Link]` tags, and live selection counts.
+- **Delete, Clean All & `⌘Z` undo** — Delete single or selected items (`⌘⌫` / `⌃↵`), confirm Clean All (`:clear`), and undo losslessly within the session.
+- **Command palette & bilingual UI** — Type `:` to filter (`:text`, `:image`, `:file`), undo, or clear. Auto-adapts to English / 简体中文 (configurable in Workflow Configuration).
+
+## Install
+
+1. Download **`ClipSelect.alfredworkflow`** from [Releases](https://github.com/Bryant-Yang/alfred-clipselect/releases) and double-click to import into Alfred.
+2. Open with keyword `clip`, or bind a Hotkey (e.g. `⌃⌥V`) in the workflow editor.
+
+> **macOS Gatekeeper note:** The release binary is unsigned. On first run, allow it in **System Settings → Privacy & Security**, or build locally from source:
+> ```bash
+> git clone https://github.com/Bryant-Yang/alfred-clipselect.git
+> cd alfred-clipselect
+> ./scripts/build.sh --package && open dist/ClipSelect.alfredworkflow
+> ```
+> To update an existing install while preserving your Hotkey, run `./scripts/build.sh --install`.
 
 ## Shortcuts
 
-| Action | Shortcut |
+| Shortcut | Action |
 | --- | --- |
-| Open ClipSelect | Keyword `clip` (configurable) or your custom Hotkey (e.g. `⌃⌥V`) |
-| Paste current item / all selected items (including mixed types) | `↵` |
-| Paste with files converted to plain-text paths | `⇧↵` |
-| Select / unselect item | `Space` or `⌘↵` |
-| Delete current item / batch-delete selected items | `⌘⌫`, `⌃↵`, or `fn+⌫` |
-| Undo delete or Clean All (current session) | `⌘Z` |
-| Command palette (filter / clean / undo) | `:` or `：` |
-| Quick Look preview (image / file) | `⌘Y` |
-| Copy original image / file without pasting | `⌥↵` |
+| `clip` or Hotkey | Open ClipSelect |
+| `Space` / `⌘↵` | Toggle selection |
+| `↵` | Paste current item, or all selected items in order |
+| `⇧↵` | Paste files as plain-text paths (supports mixed selections) |
+| `⌘⌫` / `⌃↵` / `fn+⌫` | Delete current or selected items |
+| `⌘Z` | Undo delete or Clean All (current session) |
+| `:` | Command palette (`:text`, `:image`, `:file`, `:clear`, `:undo`) |
+| `⌘Y` / `⌥↵` | Quick Look preview / Copy original media without pasting |
 
-## Requirements
+## Requirements & Privacy
 
-- macOS 13.0+ (Apple Silicon & Intel Universal Binary)
-- Alfred 5 or Alfred 6 with Powerpack and **Clipboard History** enabled (`Alfred Preferences → Features → Clipboard History`)
-- macOS **Accessibility** permission granted to Alfred (for auto-paste and optional `Space` / `⌘⌫` / `⌘Z` shortcuts)
-- Xcode Command Line Tools (`swiftc`) to build from source
-
-## Build & Install
-
-```bash
-git clone https://github.com/Bryant-Yang/alfred-clipselect.git
-cd alfred-clipselect
-./scripts/build.sh --package
-open dist/ClipSelect.alfredworkflow
-```
-
-To update an already-installed copy in place (preserving your bound Hotkey):
-
-```bash
-./scripts/build.sh --install
-```
-
-## Privacy & Architecture
-
-- **100% local, zero network calls, zero telemetry.**
-- Reads and manages Alfred's local `clipboard.alfdb` via parameterized `libsqlite3` queries inside `BEGIN IMMEDIATE` transactions.
-- `space-select` is an optional, session-scoped keyboard helper that starts only while ClipSelect is open and exits immediately when Alfred closes (cleaning up session state and temporary undo backups). You can disable it in **Configure Workflow…** and still use all native Alfred modifiers (`⌘↵`, `⌃↵`, `⇧↵`, `:`).
+- **Requirements:** macOS 13.0+ (Apple Silicon & Intel Universal Binary), Alfred 5 or 6 with Powerpack, Clipboard History enabled, and Accessibility permission for Alfred.
+- **100% local:** Zero network requests, zero telemetry. Reads/updates Alfred's local `clipboard.alfdb` via parameterized `libsqlite3` transactions; temporary undo snapshots and caches are purged automatically on close or Clean All.
+- **Optional helper:** `space-select` runs only while ClipSelect is open and exits immediately when Alfred closes. It can be disabled in **Configure Workflow…** (native `⌘↵`, `⌃↵`, `⇧↵`, `:` still work).
 
 ## License
 

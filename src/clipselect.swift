@@ -7,7 +7,29 @@ import SQLite3
 
 private let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-private let kindNames: [Int: String] = [0: "文字", 1: "图片", 2: "文件"]
+private let isZH: Bool = {
+    let pref = (ProcessInfo.processInfo.environment["clipselect_language"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    if pref == "zh" || pref == "zh-cn" || pref == "zh-hans" { return true }
+    if pref == "en" { return false }
+    return (Locale.preferredLanguages.first?.lowercased().hasPrefix("zh")) ?? false
+}()
+
+private func tr(_ zh: String, _ en: String) -> String {
+    isZH ? zh : en
+}
+
+private let kindNames: [Int: String] = [
+    0: tr("文字", "Text"),
+    1: tr("图片", "Image"),
+    2: tr("文件", "File")
+]
+private let kindSearchTerms: [Int: [String]] = [
+    0: ["文字", "text"],
+    1: ["图片", "image", "img"],
+    2: ["文件", "file"]
+]
 private let rasterImageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "heic", "heif", "tif", "tiff", "bmp"]
 private let previewImageExtensions: Set<String> = rasterImageExtensions.union(["gif"])
 
@@ -59,9 +81,9 @@ private struct CountSummary {
 
     var breakdown: String {
         var parts: [String] = []
-        if text > 0 { parts.append("\(text) 条文字") }
-        if image > 0 { parts.append("\(image) 张图片") }
-        if file > 0 { parts.append("\(file) 条文件") }
+        if text > 0 { parts.append(tr("\(text) 条文字", "\(text) text")) }
+        if image > 0 { parts.append(tr("\(image) 张图片", "\(image) \(image == 1 ? "image" : "images")")) }
+        if file > 0 { parts.append(tr("\(file) 条文件", "\(file) \(file == 1 ? "file" : "files")")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -124,7 +146,7 @@ private func mediaPath(_ token: String?) -> String? {
 
 private func cacheDir() throws -> String {
     let cache = env("alfred_workflow_cache")
-    guard !cache.isEmpty else { throw ClipError.message("Alfred 缓存目录不可用。") }
+    guard !cache.isEmpty else { throw ClipError.message(tr("Alfred 缓存目录不可用。", "Alfred workflow cache directory is unavailable.")) }
     try fm.createDirectory(atPath: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     return cache
 }
@@ -248,7 +270,7 @@ private func loadActiveState() throws -> SessionState {
     let state = try JSONDecoder().decode(SessionState.self, from: data)
     let expected = env("clipSession")
     if !expected.isEmpty && state.session != expected {
-        throw ClipError.message("选择会话已过期。")
+        throw ClipError.message(tr("选择会话已过期。", "Selection session expired."))
     }
     return state
 }
@@ -292,7 +314,7 @@ private final class ClipDB {
         let rc = sqlite3_open_v2(path, &handle, flags, nil)
         guard rc == SQLITE_OK, let opened = handle else {
             if let handle = handle { sqlite3_close(handle) }
-            throw ClipError.message("无法读取 Alfred 剪贴板历史。")
+            throw ClipError.message(tr("无法读取 Alfred 剪贴板历史。", "Unable to read Alfred Clipboard History."))
         }
         sqlite3_busy_timeout(opened, 5000)
         self.db = opened
@@ -423,7 +445,7 @@ private final class ClipDB {
         let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
         if let errMsg = errMsg { sqlite3_free(errMsg) }
         guard rc == SQLITE_OK else {
-            throw ClipError.message("更新剪贴板数据库失败。")
+            throw ClipError.message(tr("更新剪贴板数据库失败。", "Failed to update clipboard database."))
         }
     }
 
@@ -478,7 +500,7 @@ private final class ClipDB {
                   sqlite3_prepare_v2(db, sqlNoID, -1, &stmtNoID, nil) == SQLITE_OK else {
                 if let s = stmtID { sqlite3_finalize(s) }
                 if let s = stmtNoID { sqlite3_finalize(s) }
-                throw ClipError.message("恢复剪贴板记录失败。")
+                throw ClipError.message(tr("恢复剪贴板记录失败。", "Failed to restore clipboard history."))
             }
             defer {
                 sqlite3_finalize(stmtID)
@@ -504,7 +526,7 @@ private final class ClipDB {
                 sqlite3_bind_int(stmtID, 6, Int32(row.dataType))
                 bindOptional(stmtID, 7, row.dataHash)
                 guard sqlite3_step(stmtID) == SQLITE_DONE else {
-                    throw ClipError.message("恢复剪贴板记录失败。")
+                    throw ClipError.message(tr("恢复剪贴板记录失败。", "Failed to restore clipboard history."))
                 }
                 if sqlite3_changes(db) == 0 {
                     sqlite3_reset(stmtNoID)
@@ -516,7 +538,7 @@ private final class ClipDB {
                     sqlite3_bind_int(stmtNoID, 5, Int32(row.dataType))
                     bindOptional(stmtNoID, 6, row.dataHash)
                     guard sqlite3_step(stmtNoID) == SQLITE_DONE else {
-                        throw ClipError.message("恢复剪贴板记录失败。")
+                        throw ClipError.message(tr("恢复剪贴板记录失败。", "Failed to restore clipboard history."))
                     }
                 }
             }
@@ -540,10 +562,10 @@ private func compactText(_ value: String, limit: Int = 82) -> String {
 private func relativeTime(_ stamp: String) -> String {
     let ts = Double(stamp) ?? 0
     let age = max(0, Date().timeIntervalSinceReferenceDate - ts)
-    if age < 60 { return "刚刚" }
-    if age < 3600 { return "\(Int(age / 60)) 分钟前" }
-    if age < 86400 { return "\(Int(age / 3600)) 小时前" }
-    return "\(Int(age / 86400)) 天前"
+    if age < 60 { return tr("刚刚", "Just now") }
+    if age < 3600 { return tr("\(Int(age / 60)) 分钟前", "\(Int(age / 60))m ago") }
+    if age < 86400 { return tr("\(Int(age / 3600)) 小时前", "\(Int(age / 3600))h ago") }
+    return tr("\(Int(age / 86400)) 天前", "\(Int(age / 86400))d ago")
 }
 
 private func readFilePaths(_ plistPath: String?) -> [String] {
@@ -629,10 +651,10 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
         let countStr = decimalFormatter.string(from: NSNumber(value: charCount)) ?? "\(charCount)"
         let title = compactText(row.clip)
         return EntryView(
-            title: title.isEmpty ? "空白文本" : title,
-            label: isLink ? "链接" : "文字",
+            title: title.isEmpty ? tr("空白文本", "Blank Text") : title,
+            label: isLink ? tr("链接", "Link") : tr("文字", "Text"),
             iconKind: isLink ? "link" : "text",
-            detail: "\(countStr) 字",
+            detail: tr("\(countStr) 字", "\(countStr) \(charCount == 1 ? "char" : "chars")"),
             names: [],
             paths: [],
             iconPath: nil,
@@ -646,11 +668,11 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     let path = mediaPath(row.token)
     if row.kind == 1 {
         let fullRange = NSRange(row.clip.startIndex..., in: row.clip)
-        var title = "图片"
+        var title = tr("图片", "Image")
         if let match = imageDimsRegex.firstMatch(in: row.clip, range: fullRange),
            let r1 = Range(match.range(at: 1), in: row.clip),
            let r2 = Range(match.range(at: 2), in: row.clip) {
-            title = "图片  \(row.clip[r1]) × \(row.clip[r2])"
+            title = tr("图片  \(row.clip[r1]) × \(row.clip[r2])", "Image  \(row.clip[r1]) × \(row.clip[r2])")
         }
         var detail = ""
         if let match = imageSizeRegex.firstMatch(in: row.clip, range: fullRange),
@@ -660,7 +682,7 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
         let exists = path.map { fm.fileExists(atPath: $0) } ?? false
         return EntryView(
             title: title,
-            label: "图片",
+            label: tr("图片", "Image"),
             iconKind: "image",
             detail: detail,
             names: [],
@@ -676,9 +698,11 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     let paths = readFilePaths(path)
     let available = paths.filter { fm.fileExists(atPath: $0) }
     let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
-    let firstName = names.first ?? "文件"
+    let firstName = names.first ?? tr("文件", "File")
     let missing = paths.count - available.count
-    let title = paths.count > 1 ? compactText(firstName, limit: 64) + " 等 \(paths.count) 项" : compactText(firstName)
+    let title = paths.count > 1
+        ? compactText(firstName, limit: 64) + tr(" 等 \(paths.count) 项", " +\(paths.count - 1) more")
+        : compactText(firstName)
     let singleImageFile: Bool = {
         guard paths.count == 1, let firstPath = paths.first else { return false }
         if available.first != nil {
@@ -689,12 +713,12 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     }()
     let detail: String
     if paths.count > 1 {
-        detail = "\(paths.count) 项"
+        detail = tr("\(paths.count) 项", "\(paths.count) items")
     } else if let firstPath = available.first {
         let resolvedURL = URL(fileURLWithPath: firstPath).resolvingSymlinksInPath()
         let rv = try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         if rv?.isDirectory == true && rv?.isPackage != true {
-            detail = "文件夹"
+            detail = tr("文件夹", "Folder")
         } else {
             let ext = URL(fileURLWithPath: firstPath).pathExtension.uppercased()
             detail = (!ext.isEmpty && ext.count <= 10) ? ext : ""
@@ -704,7 +728,7 @@ private func describeEntry(_ row: ClipRow) -> EntryView {
     }
     return EntryView(
         title: title,
-        label: singleImageFile ? "图片" : "文件",
+        label: singleImageFile ? tr("图片", "Image") : tr("文件", "File"),
         iconKind: singleImageFile ? "image" : "file",
         detail: detail,
         names: names,
@@ -1173,7 +1197,7 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
     if kind == 2 {
         let urls: [URL] = try paths.map { path in
             guard path.hasPrefix("/"), fm.fileExists(atPath: path) else {
-                throw ClipError.message("有文件已移动或删除，请重新选择。")
+                throw ClipError.message(tr("有文件已移动或删除，请重新选择。", "One or more files were moved or deleted."))
             }
             return URL(fileURLWithPath: path)
         }
@@ -1185,7 +1209,7 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
     } else if paths.count == 1 {
         let path = paths[0]
         guard let encoded = loadImagePasteData(at: path) else {
-            throw ClipError.message("无法读取图片内容，请重新选择。")
+            throw ClipError.message(tr("无法读取图片内容，请重新选择。", "Unable to read image data."))
         }
         let item = NSPasteboardItem()
         item.setData(encoded.png, forType: .png)
@@ -1198,7 +1222,7 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
         let stamp = Int(Date().timeIntervalSince1970)
         items = try paths.enumerated().map { index, path in
             guard let encoded = loadImagePasteData(at: path) else {
-                throw ClipError.message("无法读取图片内容，请重新选择。")
+                throw ClipError.message(tr("无法读取图片内容，请重新选择。", "Unable to read image data."))
             }
             let fileURL = URL(fileURLWithPath: "\(batchDir)/Clipboard-\(stamp)-\(index + 1).png")
             try encoded.png.write(to: fileURL, options: .atomic)
@@ -1212,7 +1236,10 @@ private func writeMediaToPasteboard(kind: Int, paths: [String]) throws {
     let pasteboard = NSPasteboard.general
     pasteboard.clearContents()
     guard pasteboard.writeObjects(items) else {
-        throw ClipError.message("无法写入\(kindNames[kind] ?? "媒体")剪贴板，请重新选择。")
+        throw ClipError.message(tr(
+            "无法写入\(kindNames[kind] ?? "媒体")剪贴板，请重新选择。",
+            "Failed to write \((kindNames[kind] ?? "media").lowercased()) to clipboard."
+        ))
     }
     if items.count > 1 {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
@@ -1457,13 +1484,13 @@ private func handlePasteSequence(targetPID: pid_t, planPath: String) {
 private func launchPasteSequence(targetPID: pid_t, steps: [PasteStep]) throws {
     let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
     guard fm.isExecutableFile(atPath: selfPath) else {
-        throw ClipError.message("无法启动多段粘贴任务。")
+        throw ClipError.message(tr("无法启动多段粘贴任务。", "Unable to start sequential paste."))
     }
     let dir = try pastePlanDir()
     let planPath = dir + "/plan-" + UUID().uuidString + ".json"
     let data = try JSONEncoder().encode(steps)
     guard fm.createFile(atPath: planPath, contents: data, attributes: [.posixPermissions: 0o600]) else {
-        throw ClipError.message("无法写入粘贴任务。")
+        throw ClipError.message(tr("无法写入粘贴任务。", "Unable to write paste plan."))
     }
 
     let proc = Process()
@@ -1514,18 +1541,18 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool, expandImageF
             appendText(row.clip)
         } else if row.kind == 1 {
             guard let path = mediaPath(row.token), fm.fileExists(atPath: path) else {
-                throw ClipError.message("图片已从 Alfred 历史移除。")
+                throw ClipError.message(tr("图片已从 Alfred 历史移除。", "Image is no longer in Alfred history."))
             }
             sealLastFiles = false
             coalesced.append(.image(path))
         } else if row.kind == 2 {
             guard let path = mediaPath(row.token) else {
-                throw ClipError.message("文件已从 Alfred 历史移除。")
+                throw ClipError.message(tr("文件已从 Alfred 历史移除。", "File is no longer in Alfred history."))
             }
             let group = readFilePaths(path)
             if pathsOnly {
                 guard !group.isEmpty else {
-                    throw ClipError.message("无法读取文件路径，请重新选择。")
+                    throw ClipError.message(tr("无法读取文件路径，请重新选择。", "Unable to read file paths."))
                 }
                 let unique = group.filter { seenPathText.insert($0).inserted }
                 if !unique.isEmpty {
@@ -1533,7 +1560,7 @@ private func buildPasteSteps(from rows: [ClipRow], pathsOnly: Bool, expandImageF
                 }
             } else {
                 guard !group.isEmpty, group.allSatisfy({ fm.fileExists(atPath: $0) }) else {
-                    throw ClipError.message("有文件已移动或删除，请重新选择。")
+                    throw ClipError.message(tr("有文件已移动或删除，请重新选择。", "One or more files were moved or deleted."))
                 }
                 if expandImageFiles && (rows.count > 1 || group.count > 1) {
                     var seenInRow: Set<String> = []
@@ -1582,15 +1609,15 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
         let pathsOnly = (command == "paste_paths")
         let targetKeys = (!copyOnly && !state.selected.isEmpty) ? state.selected : [input]
         guard !targetKeys.isEmpty, targetKeys.allSatisfy(isValidKey) else {
-            throw ClipError.message("请先选择要粘贴的条目。")
+            throw ClipError.message(tr("请先选择要粘贴的条目。", "Select at least one item to paste."))
         }
         let db = try ClipDB(readOnly: true)
         let rows = db.findEntries(keys: targetKeys)
         guard rows.count == targetKeys.count, !rows.isEmpty else {
-            throw ClipError.message("条目已从 Alfred 历史移除，请重新选择。")
+            throw ClipError.message(tr("条目已从 Alfred 历史移除，请重新选择。", "Item is no longer in Alfred history."))
         }
         if pathsOnly && !rows.contains(where: { $0.kind == 2 }) {
-            throw ClipError.message("仅包含文件条目时支持粘贴路径。")
+            throw ClipError.message(tr("仅包含文件条目时支持粘贴路径。", "Paste paths is available only when files are selected."))
         }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -1598,7 +1625,7 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
         let expandImageFiles = !pathsOnly && !copyOnly && !isFinder
         let steps = try buildPasteSteps(from: rows, pathsOnly: pathsOnly, expandImageFiles: expandImageFiles)
         guard !steps.isEmpty else {
-            throw ClipError.message("请先选择要粘贴的条目。")
+            throw ClipError.message(tr("请先选择要粘贴的条目。", "Select at least one item to paste."))
         }
 
         let output: [String: Any]
@@ -1636,7 +1663,7 @@ private func handlePaste(input: String, command: String) -> [String: Any] {
     } catch let ClipError.message(msg) {
         return workflowOutput(arg: msg, clipReady: "0")
     } catch {
-        return workflowOutput(arg: "条目已不可用，请重新打开历史并选择。", clipReady: "0")
+        return workflowOutput(arg: tr("条目已不可用，请重新打开历史并选择。", "Item is no longer available. Reopen ClipSelect and try again."), clipReady: "0")
     }
 }
 
@@ -1701,9 +1728,30 @@ private func renderCommandPalette(search: String, summary: CountSummary, state: 
         ))
     }
 
-    addFilter(uid: "clipselect-cmd-text", title: ":文字", subtitle: "仅看文字与链接 · \(summary.text) 条", autocomplete: ":文字 ", iconKind: "text", keys: ["文字", "text", "wz", "w"])
-    addFilter(uid: "clipselect-cmd-image", title: ":图片", subtitle: "仅看图片 · \(summary.image) 张", autocomplete: ":图片 ", iconKind: "image", keys: ["图片", "image", "img", "tp", "t"])
-    addFilter(uid: "clipselect-cmd-file", title: ":文件", subtitle: "仅看文件 · \(summary.file) 条", autocomplete: ":文件 ", iconKind: "file", keys: ["文件", "file", "wj", "f"])
+    addFilter(
+        uid: "clipselect-cmd-text",
+        title: tr(":文字", ":text"),
+        subtitle: tr("仅看文字与链接 · \(summary.text) 条", "Show text and links only · \(summary.text)"),
+        autocomplete: tr(":文字 ", ":text "),
+        iconKind: "text",
+        keys: ["文字", "text", "wz", "w"]
+    )
+    addFilter(
+        uid: "clipselect-cmd-image",
+        title: tr(":图片", ":image"),
+        subtitle: tr("仅看图片 · \(summary.image) 张", "Show images only · \(summary.image)"),
+        autocomplete: tr(":图片 ", ":image "),
+        iconKind: "image",
+        keys: ["图片", "image", "img", "tp", "t"]
+    )
+    addFilter(
+        uid: "clipselect-cmd-file",
+        title: tr(":文件", ":file"),
+        subtitle: tr("仅看文件 · \(summary.file) 条", "Show files only · \(summary.file)"),
+        autocomplete: tr(":文件 ", ":file "),
+        iconKind: "file",
+        keys: ["文件", "file", "wj", "f"]
+    )
 
     if !state.selected.isEmpty {
         let uid = "clipselect-cmd-delete-selected"
@@ -1712,8 +1760,8 @@ private func renderCommandPalette(search: String, summary: CountSummary, state: 
             keys: ["删除", "删除所选", "del", "delete", "sc"],
             item: buildItem(
                 uid: uid,
-                title: ":删除所选  ·  \(state.selected.count) 条",
-                subtitle: "批量删除已勾选的历史条目 · ⌘Z 可撤销",
+                title: tr(":删除所选  ·  \(state.selected.count) 条", ":delete  ·  \(state.selected.count) selected"),
+                subtitle: tr("批量删除已勾选的历史条目 · ⌘Z 可撤销", "Delete selected history items · ⌘Z to undo"),
                 arg: "selected",
                 valid: true,
                 iconPath: icon,
@@ -1730,8 +1778,11 @@ private func renderCommandPalette(search: String, summary: CountSummary, state: 
             keys: ["撤销", "恢复", "undo", "cx", "u"],
             item: buildItem(
                 uid: uid,
-                title: ":撤销  ·  恢复 \(last.count) 条历史",
-                subtitle: "撤销上次\(last.isClearAll ? "清空" : "删除")（快捷键 ⌘Z）",
+                title: tr(":撤销  ·  恢复 \(last.count) 条历史", ":undo  ·  Restore \(last.count) \(last.count == 1 ? "item" : "items")"),
+                subtitle: tr(
+                    "撤销上次\(last.isClearAll ? "清空" : "删除")（快捷键 ⌘Z）",
+                    "Undo last \(last.isClearAll ? "clean all" : "delete") (shortcut ⌘Z)"
+                ),
                 arg: "undo",
                 valid: true,
                 iconPath: icon,
@@ -1744,13 +1795,13 @@ private func renderCommandPalette(search: String, summary: CountSummary, state: 
     if summary.total > 0 {
         let uid = "clipselect-cmd-clear"
         let icon = renderIconPath(for: IconSpec(id: uid, kind: "clear", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
-        let detail = summary.breakdown.isEmpty ? "" : "（\(summary.breakdown)）"
+        let detail = summary.breakdown.isEmpty ? "" : tr("（\(summary.breakdown)）", " (\(summary.breakdown))")
         entries.append(PaletteEntry(
             keys: ["清空", "清空全部", "清理", "clean", "clean all", "clear", "qk", "c"],
             item: buildItem(
                 uid: uid,
-                title: ":清空  ·  清空全部历史（共 \(summary.total) 条）",
-                subtitle: "清空全部剪贴板历史\(detail) · 回车二次确认",
+                title: tr(":清空  ·  清空全部历史（共 \(summary.total) 条）", ":clear  ·  Clean All History (\(summary.total) items)"),
+                subtitle: tr("清空全部剪贴板历史\(detail) · 回车二次确认", "Remove all clipboard history\(detail) · ↵ to confirm"),
                 arg: "ask",
                 valid: true,
                 iconPath: icon,
@@ -1807,8 +1858,11 @@ private func handleList(query: String) -> [String: Any] {
                 return response([
                     buildItem(
                         uid: "clipselect-confirm-clear",
-                        title: "确认清空全部剪贴板历史  ·  共 \(summary.total) 条",
-                        subtitle: "\(breakdownPrefix)关闭窗口前可按 ⌘Z 撤销，回车立即清空",
+                        title: tr("确认清空全部剪贴板历史  ·  共 \(summary.total) 条", "Confirm Clean All History  ·  \(summary.total) items"),
+                        subtitle: tr(
+                            "\(breakdownPrefix)关闭窗口前可按 ⌘Z 撤销，回车立即清空",
+                            "\(breakdownPrefix)Press ⌘Z before closing to undo · ↵ to clear"
+                        ),
                         arg: "all",
                         valid: true,
                         iconPath: clearIcon,
@@ -1817,8 +1871,8 @@ private func handleList(query: String) -> [String: Any] {
                     ),
                     buildItem(
                         uid: "clipselect-cancel-clear",
-                        title: "取消清空",
-                        subtitle: "返回剪贴板历史 · 或按 Esc 退出",
+                        title: tr("取消清空", "Cancel"),
+                        subtitle: tr("返回剪贴板历史 · 或按 Esc 退出", "Return to clipboard history · or press Esc"),
                         arg: "cancel",
                         valid: true,
                         iconPath: cancelIcon,
@@ -1836,8 +1890,8 @@ private func handleList(query: String) -> [String: Any] {
                 return response([
                     buildItem(
                         uid: "clipselect-undo-empty",
-                        title: "已清空 \(last.count) 条历史  ·  按 ⌘Z 或回车撤销",
-                        subtitle: "按 Esc 关闭窗口后将彻底清除临时备份",
+                        title: tr("已清空 \(last.count) 条历史  ·  按 ⌘Z 或回车撤销", "Cleared \(last.count) items  ·  Press ⌘Z or ↵ to Undo"),
+                        subtitle: tr("按 Esc 关闭窗口后将彻底清除临时备份", "Temporary backup is purged permanently when Alfred closes"),
                         arg: "undo",
                         valid: true,
                         iconPath: undoIcon,
@@ -1850,8 +1904,8 @@ private func handleList(query: String) -> [String: Any] {
             return response([
                 buildItem(
                     uid: "clipselect-empty",
-                    title: "剪贴板历史为空",
-                    subtitle: "复制文字、图片或文件后，就会出现在这里",
+                    title: tr("剪贴板历史为空", "Clipboard History Is Empty"),
+                    subtitle: tr("复制文字、图片或文件后，就会出现在这里", "Copy text, images, or files and they will appear here"),
                     valid: false,
                     iconPath: emptyIcon
                 )
@@ -1907,10 +1961,10 @@ private func handleList(query: String) -> [String: Any] {
                 }
             }
             var parts: [String] = []
-            if images > 0 { parts.append("\(images)图") }
-            if texts > 0 { parts.append("\(texts)文") }
-            if files > 0 { parts.append("\(files)文件") }
-            return parts.joined(separator: " ")
+            if images > 0 { parts.append(tr("\(images)图", "\(images) img")) }
+            if texts > 0 { parts.append(tr("\(texts)文", "\(texts) text")) }
+            if files > 0 { parts.append(tr("\(files)文件", "\(files) \(files == 1 ? "file" : "files")")) }
+            return parts.joined(separator: isZH ? " " : ", ")
         }()
         let allSelectedAvailable = selectedViews.allSatisfy { !$0.view.unavailable }
         let selectedFileViews = selectedViews.filter { $0.row.kind == 2 }
@@ -1927,7 +1981,8 @@ private func handleList(query: String) -> [String: Any] {
             let view = describeEntry(row)
             if categoryKind == 1 && view.iconKind != "image" { continue }
             if row.kind != 0 && !normalizedTerm.isEmpty {
-                let haystacks = [kindNames[row.kind] ?? "", view.label, view.title] + view.names
+                let extraImageTerms = view.iconKind == "image" ? ["图片", "image", "img"] : []
+                let haystacks = (kindSearchTerms[row.kind] ?? []) + extraImageTerms + [view.label, view.title] + view.names
                 let matched = haystacks.contains { $0.precomposedStringWithCanonicalMapping.lowercased().contains(normalizedTerm) }
                 if !matched { continue }
             }
@@ -1938,20 +1993,26 @@ private func handleList(query: String) -> [String: Any] {
 
             let hint: String
             if view.unavailable {
-                hint = view.missing > 0 ? "\(view.missing) 项已移动或删除" : "原内容已不可用"
+                hint = view.missing > 0
+                    ? tr("\(view.missing) 项已移动或删除", "\(view.missing) moved or deleted")
+                    : tr("原内容已不可用", "Original item unavailable")
             } else if picking {
                 let totalSel = state.selected.count
-                let breakdownTag = selectedSummary.isEmpty ? "" : "（\(selectedSummary)）"
-                let prefix = order > 0 ? "已选 \(order)/\(totalSel)\(breakdownTag)" : "已选 \(totalSel) 项\(breakdownTag)"
+                let breakdownTag = selectedSummary.isEmpty ? "" : tr("（\(selectedSummary)）", " (\(selectedSummary))")
+                let prefix = order > 0
+                    ? tr("已选 \(order)/\(totalSel)\(breakdownTag)", "Selected \(order)/\(totalSel)\(breakdownTag)")
+                    : tr("已选 \(totalSel) 项\(breakdownTag)", "\(totalSel) selected\(breakdownTag)")
                 if canPasteSelected {
-                    let pasteHint = canPasteSelectedPaths ? "↵ 粘贴 · ⇧↵ 贴路径" : "↵ 粘贴"
+                    let pasteHint = canPasteSelectedPaths
+                        ? tr("↵ 粘贴 · ⇧↵ 贴路径", "↵ Paste · ⇧↵ Paths")
+                        : tr("↵ 粘贴", "↵ Paste")
                     hint = order > 0
-                        ? "\(prefix) · \(pasteHint) · ⌘⌫ 删除"
-                        : "\(prefix) · 空格勾选 · \(pasteHint) · ⌘⌫ 删除"
+                        ? tr("\(prefix) · \(pasteHint) · ⌘⌫ 删除", "\(prefix) · \(pasteHint) · ⌘⌫ Delete")
+                        : tr("\(prefix) · 空格勾选 · \(pasteHint) · ⌘⌫ 删除", "\(prefix) · Space Select · \(pasteHint) · ⌘⌫ Delete")
                 } else if canPasteSelectedPaths {
-                    hint = "\(prefix)（含失效文件）· ⇧↵ 贴路径 · ⌘⌫ 删除"
+                    hint = tr("\(prefix)（含失效文件）· ⇧↵ 贴路径 · ⌘⌫ 删除", "\(prefix) (missing files) · ⇧↵ Paths · ⌘⌫ Delete")
                 } else {
-                    hint = "\(prefix)（含失效项）· ⌘⌫ 批量删除"
+                    hint = tr("\(prefix)（含失效项）· ⌘⌫ 批量删除", "\(prefix) (unavailable items) · ⌘⌫ Delete")
                 }
             } else {
                 hint = ""
@@ -1964,28 +2025,28 @@ private func handleList(query: String) -> [String: Any] {
             var mods: [String: Any] = [
                 "cmd": [
                     "valid": true,
-                    "subtitle": order > 0 ? "取消勾选（空格）" : "勾选这条（空格）",
+                    "subtitle": order > 0 ? tr("取消勾选（空格）", "Unselect (Space)") : tr("勾选这条（空格）", "Select item (Space)"),
                     "variables": ["clipCommand": "toggle"]
                 ],
                 "ctrl": [
                     "valid": true,
                     "subtitle": picking
-                        ? "删除已选的 \(state.selected.count) 条历史（⌘Z 可撤销）"
-                        : "删除这条历史（⌘Z 可撤销）",
+                        ? tr("删除已选的 \(state.selected.count) 条历史（⌘Z 可撤销）", "Delete \(state.selected.count) selected items (⌘Z to undo)")
+                        : tr("删除这条历史（⌘Z 可撤销）", "Delete this item (⌘Z to undo)"),
                     "variables": ["clipCommand": "manage", "clipAction": picking ? "delete_selected" : "delete"]
                 ]
             ]
             if row.kind != 0 && !picking {
                 mods["alt"] = [
                     "valid": !view.unavailable,
-                    "subtitle": view.unavailable ? hint : "复制原\(view.label) · 稍后按 ⌘V 粘贴",
+                    "subtitle": view.unavailable ? hint : tr("复制原\(view.label) · 稍后按 ⌘V 粘贴", "Copy \(view.label.lowercased()) · paste later with ⌘V"),
                     "variables": ["clipCommand": "copy"]
                 ]
             }
             if canPasteSelectedPaths {
                 let shiftSub = selectedKinds == [2]
-                    ? "按勾选顺序粘贴已选 \(state.selected.count) 项的文件路径文本"
-                    : "按勾选顺序粘贴已选 \(state.selected.count) 项（文件以路径文本粘贴）"
+                    ? tr("按勾选顺序粘贴已选 \(state.selected.count) 项的文件路径文本", "Paste file paths for \(state.selected.count) selected items in order")
+                    : tr("按勾选顺序粘贴已选 \(state.selected.count) 项（文件以路径文本粘贴）", "Paste \(state.selected.count) selected items in order (files as paths)")
                 mods["shift"] = [
                     "valid": true,
                     "subtitle": shiftSub,
@@ -1994,7 +2055,9 @@ private func handleList(query: String) -> [String: Any] {
             } else if !picking && row.kind == 2 {
                 mods["shift"] = [
                     "valid": !view.paths.isEmpty,
-                    "subtitle": view.paths.count > 1 ? "粘贴这 \(view.paths.count) 个文件的路径文本" : "粘贴文件路径文本",
+                    "subtitle": view.paths.count > 1
+                        ? tr("粘贴这 \(view.paths.count) 个文件的路径文本", "Paste paths for \(view.paths.count) files as text")
+                        : tr("粘贴文件路径文本", "Paste file path as text"),
                     "variables": ["clipCommand": "paste_paths"]
                 ]
             }
@@ -2027,11 +2090,11 @@ private func handleList(query: String) -> [String: Any] {
         // 6. Contextual top command only when user explicitly typed clean/undo keywords
         if !picking && wantsClear {
             let icon = renderIconPath(for: IconSpec(id: "clear-all", kind: "clear", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
-            let detail = summary.breakdown.isEmpty ? "" : "（\(summary.breakdown)）"
+            let detail = summary.breakdown.isEmpty ? "" : tr("（\(summary.breakdown)）", " (\(summary.breakdown))")
             items.insert(buildItem(
                 uid: "clipselect-clear-all",
-                title: "清空全部历史…",
-                subtitle: "共 \(summary.total) 条\(detail) · 回车进入二次确认",
+                title: tr("清空全部历史…", "Clean All History…"),
+                subtitle: tr("共 \(summary.total) 条\(detail) · 回车进入二次确认", "\(summary.total) items\(detail) · ↵ to confirm"),
                 arg: "ask",
                 valid: true,
                 iconPath: icon,
@@ -2042,8 +2105,11 @@ private func handleList(query: String) -> [String: Any] {
             let icon = renderIconPath(for: IconSpec(id: "undo-top", kind: "undo", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
             items.insert(buildItem(
                 uid: "clipselect-undo-top",
-                title: "撤销上次\(last.isClearAll ? "清空" : "删除")  ·  恢复 \(last.count) 条历史",
-                subtitle: "回车或按 ⌘Z 立即恢复",
+                title: tr(
+                    "撤销上次\(last.isClearAll ? "清空" : "删除")  ·  恢复 \(last.count) 条历史",
+                    "Undo \(last.isClearAll ? "Clean All" : "Delete")  ·  Restore \(last.count) \(last.count == 1 ? "item" : "items")"
+                ),
+                subtitle: tr("回车或按 ⌘Z 立即恢复", "Press ↵ or ⌘Z to restore"),
                 arg: "undo",
                 valid: true,
                 iconPath: icon,
@@ -2056,8 +2122,8 @@ private func handleList(query: String) -> [String: Any] {
             let emptyIcon = renderIconPath(for: IconSpec(id: "nomatch", kind: "empty", path: nil, order: 0, picking: false, disabled: false), cacheDir: iconsDir)
             items.append(buildItem(
                 uid: "clipselect-empty",
-                title: "没有找到匹配内容",
-                subtitle: "输入 : 打开命令面板（:文字 / :图片 / :文件 / :清空）",
+                title: tr("没有找到匹配内容", "No Matching Items"),
+                subtitle: tr("输入 : 打开命令面板（:文字 / :图片 / :文件 / :清空）", "Type : for command palette (:text / :image / :file / :clear)"),
                 valid: false,
                 iconPath: emptyIcon,
                 mods: ["cmd": ["valid": false], "ctrl": ["valid": false]]
@@ -2069,8 +2135,11 @@ private func handleList(query: String) -> [String: Any] {
         return [
             "items": [
                 [
-                    "title": "未找到 Alfred 剪贴板历史数据库",
-                    "subtitle": "请先在 Alfred Preferences → Features → Clipboard History 中开启剪贴板历史",
+                    "title": tr("未找到 Alfred 剪贴板历史数据库", "Alfred Clipboard History Database Not Found"),
+                    "subtitle": tr(
+                        "请先在 Alfred Preferences → Features → Clipboard History 中开启剪贴板历史",
+                        "Enable Clipboard History in Alfred Preferences → Features → Clipboard History"
+                    ),
                     "valid": false
                 ]
             ]
@@ -2079,8 +2148,8 @@ private func handleList(query: String) -> [String: Any] {
         return [
             "items": [
                 [
-                    "title": "无法读取 Alfred 剪贴板历史",
-                    "subtitle": "请重新打开剪贴板多选工作流",
+                    "title": tr("无法读取 Alfred 剪贴板历史", "Unable to Read Alfred Clipboard History"),
+                    "subtitle": tr("请重新打开剪贴板多选工作流", "Please reopen ClipSelect and try again"),
                     "valid": false
                 ]
             ]

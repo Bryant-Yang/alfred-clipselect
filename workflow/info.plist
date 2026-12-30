@@ -212,7 +212,7 @@
 				<key>subtext</key>
 				<string>Search, multi-select, paste, delete &amp; clean Alfred Clipboard History</string>
 				<key>text</key>
-				<string>ClipSelect · 剪贴板多选</string>
+				<string>ClipSelect</string>
 				<key>withspace</key>
 				<false/>
 			</dict>
@@ -301,9 +301,9 @@
 				<key>withspace</key>
 				<false/>
 				<key>runningsubtext</key>
-				<string>搜索文字、图片和文件</string>
+				<string>Search text, images, and files…</string>
 				<key>title</key>
-				<string>剪贴板历史</string>
+				<string>ClipSelect</string>
 			</dict>
 		</dict>
 		<dict>
@@ -327,7 +327,7 @@
 						<key>matchstring</key>
 						<string>toggle</string>
 						<key>outputlabel</key>
-						<string>勾选或取消</string>
+						<string>Toggle Selection</string>
 						<key>uid</key>
 						<string>E2FAE1DB-82DA-49F3-952B-CAAF545A5F20</string>
 					</dict>
@@ -341,7 +341,7 @@
 						<key>matchstring</key>
 						<string>manage</string>
 						<key>outputlabel</key>
-						<string>删除或清空</string>
+						<string>Delete / Clean / Undo</string>
 						<key>uid</key>
 						<string>9A4E2F1B-7C83-4D62-B5E1-3F8C2A6D9E40</string>
 					</dict>
@@ -396,7 +396,7 @@
 						<key>matchstring</key>
 						<string>1</string>
 						<key>outputlabel</key>
-						<string>粘贴文字</string>
+						<string>Paste Text</string>
 						<key>uid</key>
 						<string>375BB2F8-9079-48D5-A107-56E91CB0B2E0</string>
 					</dict>
@@ -410,7 +410,7 @@
 						<key>matchstring</key>
 						<string>media</string>
 						<key>outputlabel</key>
-						<string>粘贴图片或文件</string>
+						<string>Paste Media</string>
 						<key>uid</key>
 						<string>6300F20A-2FAC-48B1-8A11-89A092EE7DD7</string>
 					</dict>
@@ -424,7 +424,7 @@
 						<key>matchstring</key>
 						<string>media-seq</string>
 						<key>outputlabel</key>
-						<string>逐张粘贴多图</string>
+						<string>Sequential Paste</string>
 						<key>uid</key>
 						<string>7B8C9D0E-1F2A-4B3C-9D4E-5F6A7B8C9D0E</string>
 					</dict>
@@ -438,7 +438,7 @@
 						<key>matchstring</key>
 						<string>copied</string>
 						<key>outputlabel</key>
-						<string>已复制</string>
+						<string>Copied</string>
 						<key>uid</key>
 						<string>0CB5BF29-DA6C-4EA6-9AE6-08DEEE1A04BF</string>
 					</dict>
@@ -452,13 +452,13 @@
 						<key>matchstring</key>
 						<string>stay</string>
 						<key>outputlabel</key>
-						<string>保持打开</string>
+						<string>Stay Open</string>
 						<key>uid</key>
 						<string>4E7B9C12-5D3A-4F81-A2C6-9B1E7D4A3F50</string>
 					</dict>
 				</array>
 				<key>elselabel</key>
-				<string>提示未完成原因</string>
+				<string>Show Error</string>
 				<key>hideelse</key>
 				<false/>
 			</dict>
@@ -588,12 +588,12 @@
 	<key>readme</key>
 	<string>Open via Keyword (default: clip) or bind a Hotkey (e.g. ⌃⌥V):
 • ↵: Paste current item, or paste all selected items in order (supports mixed text + images + files)
-• ⇧↵: Paste files as plain-text paths (works for single/multi files and mixed selections containing files)
+• ⇧↵: Paste files as plain-text paths (works for single/multi files and mixed selections)
 • Space / ⌘↵: Toggle selection (zero layout shift)
 • ⌘⌫ / ⌃↵ / fn+⌫: Delete current item or batch-delete selected items
-• ⌘Z: Undo delete or clean-all within the current session (auto-purged on close)
-• Type : for command palette (:文字 / :图片 / :文件 / :清空 / :撤销; also accepts :text / :image / :file / clean all)
-• ⌘Y: Quick Look preview, ⌥↵: Copy original image/file without pasting</string>
+• ⌘Z: Undo delete or Clean All within the current session (auto-purged on close)
+• Type : for command palette (:text / :image / :file / :clear / :undo; also accepts Chinese commands)
+• ⌘Y: Quick Look preview · ⌥↵: Copy original image/file without pasting</string>
 	<key>uidata</key>
 	<dict>
 		<key>A91B2C3D-4E5F-4678-9A0B-1C2D3E4F5A6B</key>
@@ -603,7 +603,7 @@
 			<key>ypos</key>
 			<real>130.0</real>
 			<key>note</key>
-			<string>Keyword 触发（默认 clip）</string>
+			<string>Keyword trigger (default: clip)</string>
 		</dict>
 		<key>F307A3FB-A70F-4F8D-95C1-E96BA22D713F</key>
 		<dict>
@@ -612,7 +612,7 @@
 			<key>ypos</key>
 			<real>0.0</real>
 			<key>note</key>
-			<string>自定义快捷键打开剪贴板历史</string>
+			<string>Custom Hotkey trigger</string>
 		</dict>
 		<key>2C7DD69A-C14F-4FA3-9ACC-33189CC3327E</key>
 		<dict>
@@ -621,7 +621,7 @@
 			<key>ypos</key>
 			<real>0.0</real>
 			<key>note</key>
-			<string>开始一次新选择</string>
+			<string>Start selection session</string>
 		</dict>
 		<key>FFA7035B-FB85-4493-B81E-2B4ED982CDF7</key>
 		<dict>
@@ -630,7 +630,7 @@
 			<key>ypos</key>
 			<real>0.0</real>
 			<key>note</key>
-			<string>剪贴板多选</string>
+			<string>Clipboard History list</string>
 		</dict>
 		<key>8B84A77B-53D1-4104-A65A-BF7C177B30C3</key>
 		<dict>
@@ -639,7 +639,7 @@
 			<key>ypos</key>
 			<real>0.0</real>
 			<key>note</key>
-			<string>勾选、删除或粘贴</string>
+			<string>Route action</string>
 		</dict>
 		<key>8A80BA8A-4BE2-41FA-8F2C-E2954A4349D7</key>
 		<dict>
@@ -648,7 +648,7 @@
 			<key>ypos</key>
 			<real>155.0</real>
 			<key>note</key>
-			<string>按选择顺序准备文字、路径或原始媒体</string>
+			<string>Prepare text, paths, or media</string>
 		</dict>
 		<key>51B28ADB-83AD-4987-918A-31D2385F9D54</key>
 		<dict>
@@ -657,7 +657,7 @@
 			<key>ypos</key>
 			<real>155.0</real>
 			<key>note</key>
-			<string>分发粘贴动作</string>
+			<string>Dispatch paste mode</string>
 		</dict>
 		<key>080C45B7-739F-44CE-AAE0-D3A6847CAD8D</key>
 		<dict>
@@ -666,7 +666,7 @@
 			<key>ypos</key>
 			<integer>65</integer>
 			<key>note</key>
-			<string>粘贴选中的文字或文件路径</string>
+			<string>Paste text or file paths</string>
 		</dict>
 		<key>7C2FA5CE-8E3A-4C16-856F-4722FCBA5054</key>
 		<dict>
@@ -675,7 +675,7 @@
 			<key>ypos</key>
 			<integer>360</integer>
 			<key>note</key>
-			<string>条目失效提示</string>
+			<string>Error notification</string>
 		</dict>
 		<key>EF5D6240-FE41-4F6B-8438-302A483E7587</key>
 		<dict>
@@ -684,7 +684,7 @@
 			<key>ypos</key>
 			<real>-105.0</real>
 			<key>note</key>
-			<string>就地勾选、删除、撤销或清空</string>
+			<string>Toggle, delete, undo, or clear</string>
 		</dict>
 		<key>B8F07779-3A7B-41D7-93CD-0D278E3EE374</key>
 		<dict>
@@ -693,7 +693,7 @@
 			<key>ypos</key>
 			<real>80.0</real>
 			<key>note</key>
-			<string>返回原输入框</string>
+			<string>Hide Alfred</string>
 		</dict>
 		<key>F4833A3D-9262-4BD6-91F9-7FFFA149AFB5</key>
 		<dict>
@@ -702,7 +702,7 @@
 			<key>ypos</key>
 			<integer>170</integer>
 			<key>note</key>
-			<string>返回目标应用</string>
+			<string>Hide Alfred</string>
 		</dict>
 		<key>C1D2E3F4-5A6B-4C7D-8E9F-0A1B2C3D4E5F</key>
 		<dict>
@@ -711,7 +711,7 @@
 			<key>ypos</key>
 			<integer>260</integer>
 			<key>note</key>
-			<string>隐藏 Alfred 后逐张粘贴多图</string>
+			<string>Hide Alfred for sequential paste</string>
 		</dict>
 		<key>2C69D6B1-8F1C-4A39-8FA3-B0A9304DCF85</key>
 		<dict>
@@ -720,7 +720,7 @@
 			<key>ypos</key>
 			<integer>245</integer>
 			<key>note</key>
-			<string>用 ⌘V 粘贴原始图片或文件</string>
+			<string>Send ⌘V for media</string>
 		</dict>
 	</dict>
 	<key>userconfigurationconfig</key>
@@ -750,6 +750,36 @@
 			<key>config</key>
 			<dict>
 				<key>default</key>
+				<string>auto</string>
+				<key>pairs</key>
+				<array>
+					<array>
+						<string>Auto (System Language)</string>
+						<string>auto</string>
+					</array>
+					<array>
+						<string>English</string>
+						<string>en</string>
+					</array>
+					<array>
+						<string>简体中文</string>
+						<string>zh</string>
+					</array>
+				</array>
+			</dict>
+			<key>description</key>
+			<string>UI language for type badges, selection hints, and command palette.</string>
+			<key>label</key>
+			<string>Language</string>
+			<key>type</key>
+			<string>popupbutton</string>
+			<key>variable</key>
+			<string>clipselect_language</string>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>default</key>
 				<false/>
 				<key>required</key>
 				<false/>
@@ -767,7 +797,7 @@
 		</dict>
 	</array>
 	<key>version</key>
-	<string>2.1.0</string>
+	<string>2.2.0</string>
 	<key>webaddress</key>
 	<string>https://github.com/Bryant-Yang/alfred-clipselect</string>
 </dict>
